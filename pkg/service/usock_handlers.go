@@ -446,7 +446,7 @@ func (s *Service) handleBLEVersionMessage(msgType ble.MessageType, absSubTypeKey
 			fwVersion, err := ParseFirmwareVersion(versionStr)
 			if err != nil {
 				s.log.Errorf("Failed to parse firmware version: %v", err)
-				s.setErrorAndSleep("Invalid firmware version format")
+				s.setServiceError("Invalid firmware version format")
 				return
 			}
 
@@ -476,7 +476,7 @@ func (s *Service) handleBLEVersionMessage(msgType ble.MessageType, absSubTypeKey
 					}
 				}
 
-				s.setErrorAndSleep(fmt.Sprintf(
+				s.setServiceError(fmt.Sprintf(
 					"Firmware version %s not supported. Minimum required: v%d.%d.%d. Please upgrade firmware.",
 					versionStr, MinMajor, MinMinor, MinPatch))
 				return
@@ -540,7 +540,9 @@ func (s *Service) handleBLEDebugMessage(msgType ble.MessageType, absSubTypeKey u
 				}
 				// The firmware rebooted and lost its cached iMX->nRF state;
 				// re-push everything so BLE consumers don't see stale values.
-				s.resyncAfterNRFReset()
+				// Off the dispatch worker: re-initialization waits for the
+				// host-session reply, which arrives through that worker.
+				go s.resyncAfterNRFReset()
 			} else {
 				s.log.Warnf("Could not decode nRF Reset Info array values: %v", resetInfoArr)
 			}

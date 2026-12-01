@@ -155,3 +155,29 @@ func TestParserZeroLengthFrameKeepsFollowingFrame(t *testing.T) {
 		t.Fatalf("got %d frames: %+v", len(got), got)
 	}
 }
+
+func TestQueuedFramesKeepArrivalOrder(t *testing.T) {
+	const n = 200
+	frames := make([][]byte, n)
+	for i := range frames {
+		frames[i] = []byte{byte(i % 3 * 0x20), byte(i)}
+	}
+	wire := encodeFrames(t, frames...)
+
+	received := make(chan byte, n)
+	u := &USOCK{
+		port:     &memoryPort{},
+		stopChan: make(chan struct{}),
+		log:      logger.NewLogger(nil, logger.LogLevelNone),
+		handler:  func(p *Payload) { received <- p.Data[0] },
+	}
+	t.Cleanup(func() { _ = u.Close() })
+	for _, b := range wire {
+		u.processByte(b)
+	}
+	for i := 0; i < n; i++ {
+		if got := <-received; got != byte(i) {
+			t.Fatalf("frame %d delivered as %d", i, got)
+		}
+	}
+}

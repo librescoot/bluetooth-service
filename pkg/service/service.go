@@ -591,8 +591,9 @@ func (s *Service) resyncAfterNRFReset() {
 	s.link.StartNegotiation()
 }
 
-// setErrorAndSleep sets an error state in Redis and blocks forever to prevent restart loops
-func (s *Service) setErrorAndSleep(errorMsg string) {
+// setServiceError publishes a fatal error state in Redis. The caller runs on
+// the ordered USOCK dispatch worker, so it returns instead of blocking.
+func (s *Service) setServiceError(errorMsg string) {
 	s.log.Errorf("Fatal error: %s", errorMsg)
 
 	// Write error state to Redis
@@ -602,8 +603,4 @@ func (s *Service) setErrorAndSleep(errorMsg string) {
 	}); err != nil {
 		s.log.Errorf("Failed to write BLE service health: %v", err)
 	}
-
-	// Block forever to prevent restart loop
-	s.log.Errorf("Blocking forever to prevent restart loop")
-	select {} // Block indefinitely
 }
