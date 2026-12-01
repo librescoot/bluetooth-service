@@ -335,10 +335,13 @@ func (u *USOCK) processByte(b byte) {
 			u.statsMu.Unlock()
 		}
 	case StateSync2:
-		if b == SyncByte2 {
+		switch b {
+		case SyncByte2:
 			u.state = StateFrameID
 			u.buffer = append(u.buffer, b)
-		} else {
+		case SyncByte1:
+			// a repeated first sync byte may itself start the frame
+		default:
 			u.state = StateSync1
 		}
 	case StateFrameID:
@@ -380,6 +383,9 @@ func (u *USOCK) processByte(b byte) {
 		u.frame.Payload = make([]byte, 0, u.frame.PayloadLen)
 		u.buffer = u.buffer[:0]
 		u.state = StatePayload
+		if u.frame.PayloadLen == 0 {
+			u.state = StatePayloadCRC1
+		}
 	case StatePayload:
 		u.frame.Payload = append(u.frame.Payload, b)
 		u.buffer = append(u.buffer, b)

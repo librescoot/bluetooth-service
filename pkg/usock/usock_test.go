@@ -116,3 +116,42 @@ func TestOtherTransportFrameLoggingUnchanged(t *testing.T) {
 		}
 	}
 }
+
+func encodeFrames(t *testing.T, frames ...[]byte) []byte {
+	t.Helper()
+	port := &memoryPort{}
+	u := &USOCK{port: port, log: logger.NewLogger(nil, logger.LogLevelNone)}
+	for _, f := range frames {
+		if err := u.WriteWithFrameID(f[0], f[1:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return port.Bytes()
+}
+
+func parseSync(wire []byte) []*Payload {
+	var got []*Payload
+	u := &USOCK{log: logger.NewLogger(nil, logger.LogLevelNone), handler: func(p *Payload) { got = append(got, p) }}
+	u.SetSyncFrameIDs(0x20, 0x40)
+	for _, b := range wire {
+		u.processByte(b)
+	}
+	return got
+}
+
+func TestParserAcceptsFrameAfterRepeatedSyncByte(t *testing.T) {
+	frame := encodeFrames(t, []byte{0x20, 1, 2, 3})
+	for _, prefix := range [][]byte{{SyncByte1}, {SyncByte1, SyncByte1}, {0x00, SyncByte1}} {
+		got := parseSync(append(append([]byte{}, prefix...), frame...))
+		if len(got) != 1 || !bytes.Equal(got[0].Data, []byte{1, 2, 3}) {
+			t.Fatalf("prefix %x: got %d frames", prefix, len(got))
+		}
+	}
+}
+
+func TestParserZeroLengthFrameKeepsFollowingFrame(t *testing.T) {
+	got := parseSync(encodeFrames(t, []byte{0x20}, []byte{0x40, 9}))
+	if len(got) != 2 || got[0].ID != 0x20 || got[0].Size != 0 || got[1].ID != 0x40 || !bytes.Equal(got[1].Data, []byte{9}) {
+		t.Fatalf("got %d frames: %+v", len(got), got)
+	}
+}
