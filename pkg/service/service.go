@@ -30,6 +30,7 @@ type usockCloser interface {
 type firmwareUpdaterInterface interface {
 	CheckAndUpdate(currentVersion string) (bool, error)
 	RecoverFromDFU() error
+	ForceUpdate() error
 }
 
 // Service represents the MDB Bluetooth service

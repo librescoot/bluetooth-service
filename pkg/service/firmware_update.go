@@ -6,10 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -114,12 +111,17 @@ type FirmwareUpdater struct {
 	// mismatch). Reset once the nRF reports up to date.
 	lastFlashedVersion string
 
-	// inProgress makes CheckAndUpdate single-flight: every VERSION response
-	// spawns a check (boot, reconnects, link fallbacks), and re-inits DURING an
-	// update produce version responses too — a concurrent second update would
-	// fight over the serial port.
+	// inProgress makes every update entry point single-flight: every VERSION
+	// response spawns a check (boot, reconnects, link fallbacks), re-inits
+	// DURING an update produce version responses too, and the Redis trigger can
+	// arrive at any time. A concurrent second update would fight over the
+	// serial port.
 	inProgress atomic.Bool
 }
+
+// errUpdateInProgress is returned when an update entry point finds another
+// update already holding the serial port.
+var errUpdateInProgress = errors.New("another firmware update is in progress")
 
 // NewFirmwareUpdater creates a new FirmwareUpdater instance
 func NewFirmwareUpdater(config FirmwareUpdateConfig, log *logger.Logger, ipcClient *ipc.Client, svc *Service) *FirmwareUpdater {
@@ -157,127 +159,6 @@ func (fu *FirmwareUpdater) setStatus(status string) {
 	if err := fu.ipc.Hash("ble").Set("firmware-update-status", status, ipc.Sync()); err != nil {
 		fu.log.Errorf("Failed to set firmware update status: %v", err)
 	}
-}
-
-// FindAvailableFirmware finds all firmware zip files in the firmware directory
-func (fu *FirmwareUpdater) FindAvailableFirmware() ([]*FirmwareVersion, error) {
-	entries, err := os.ReadDir(fu.config.FirmwareDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil // Directory doesn't exist, not an error
-		}
-		return nil, fmt.Errorf("failed to read firmware directory: %w", err)
-	}
-
-	var versions []*FirmwareVersion
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if !strings.HasSuffix(name, ".zip") {
-			continue
-		}
-
-		// Extract version from filename (e.g., "nrf-fw-v2.3.4-2-ls.zip")
-		baseName := strings.TrimSuffix(name, ".zip")
-
-		// Try to find version pattern in filename
-		versionStr := extractVersionFromFilename(baseName)
-		if versionStr == "" {
-			fu.log.Debugf("Could not extract version from firmware file: %s", name)
-			continue
-		}
-
-		version, err := ParseFirmwareVersion(versionStr)
-		if err != nil {
-			fu.log.Debugf("Could not parse version from firmware file %s: %v", name, err)
-			continue
-		}
-
-		versions = append(versions, version)
-	}
-
-	// Sort versions in descending order (newest first)
-	sort.Slice(versions, func(i, j int) bool {
-		return versions[i].Compare(versions[j]) > 0
-	})
-
-	return versions, nil
-}
-
-// extractVersionFromFilename extracts a version string from a firmware filename
-func extractVersionFromFilename(filename string) string {
-	// Look for patterns like "v1.2.3" or "v1.2.3-4" or "v1.2.3-4-ls"
-	parts := strings.Split(filename, "-")
-	for i, part := range parts {
-		if strings.HasPrefix(part, "v") && len(part) > 1 {
-			// Found potential version start, reconstruct version string
-			versionParts := []string{part}
-			for j := i + 1; j < len(parts); j++ {
-				versionParts = append(versionParts, parts[j])
-			}
-			return strings.Join(versionParts, "-")
-		}
-	}
-	return ""
-}
-
-// GetLatestFirmware returns the latest available firmware version and its path
-func (fu *FirmwareUpdater) GetLatestFirmware() (*FirmwareVersion, string, error) {
-	versions, err := fu.FindAvailableFirmware()
-	if err != nil {
-		return nil, "", err
-	}
-	if len(versions) == 0 {
-		return nil, "", nil
-	}
-
-	latest := versions[0]
-
-	// Find the firmware file path
-	path, err := fu.findFirmwarePath(latest)
-	if err != nil {
-		return nil, "", err
-	}
-
-	return latest, path, nil
-}
-
-// findFirmwarePath finds the path to a firmware zip file for a given version
-func (fu *FirmwareUpdater) findFirmwarePath(version *FirmwareVersion) (string, error) {
-	entries, err := os.ReadDir(fu.config.FirmwareDir)
-	if err != nil {
-		return "", fmt.Errorf("failed to read firmware directory: %w", err)
-	}
-
-	// Match on the version as it was written, not the canonical form. String()
-	// re-emits the parts in a fixed order, build then suffix, which round-trips
-	// a release tag like v2.0.0-1-ls but reorders a git describe version like
-	// v2.7.2-ls-3-ge34b878 into v2.7.2-3-ls-ge34b878. The parser bins the parts
-	// by whether they look numeric rather than by position, so the original
-	// order is not recoverable from the fields. Filenames carry the original,
-	// so canonicalising here made every untagged build unfindable.
-	versionStr := version.Raw
-	if versionStr == "" {
-		versionStr = version.String()
-	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if !strings.HasSuffix(name, ".zip") {
-			continue
-		}
-
-		// Check if this file matches the version
-		if strings.Contains(name, versionStr) || strings.Contains(name, strings.TrimPrefix(versionStr, "v")) {
-			return filepath.Join(fu.config.FirmwareDir, name), nil
-		}
-	}
-
-	return "", fmt.Errorf("firmware file not found for version %s", versionStr)
 }
 
 // CheckAndUpdate compares the nRF's running application version against the
@@ -359,6 +240,11 @@ func (fu *FirmwareUpdater) PerformStagedUpdate(pair *ZipPair) error {
 // running, and the post-flash ReconnectUSock + SubscribeToRedisChannels
 // brings the service up identically to a normal startup.
 func (fu *FirmwareUpdater) RecoverFromDFU() error {
+	if !fu.inProgress.CompareAndSwap(false, true) {
+		return errUpdateInProgress
+	}
+	defer fu.inProgress.Store(false)
+
 	pair, err := FindLatestZipPair(fu.config.FirmwareDir)
 	if err != nil {
 		fu.setStatus("idle")
@@ -370,6 +256,29 @@ func (fu *FirmwareUpdater) RecoverFromDFU() error {
 	}
 	fu.log.Warnf("Recovering nRF stuck in DFU mode -> flashing %s", pair.Version)
 	return fu.runStagedUpdate(pair, "recovering")
+}
+
+// ForceUpdate flashes the latest zip pair without comparing it to the running
+// version, so it also reflashes the same version or downgrades. It records the
+// flashed version for the convergence guard, so the VERSION check after the
+// reconnect does not immediately reflash a zip whose filename version the
+// firmware never reports.
+func (fu *FirmwareUpdater) ForceUpdate() error {
+	if !fu.inProgress.CompareAndSwap(false, true) {
+		return errUpdateInProgress
+	}
+	defer fu.inProgress.Store(false)
+
+	pair, err := FindLatestZipPair(fu.config.FirmwareDir)
+	if err != nil {
+		return fmt.Errorf("scanning %s: %w", fu.config.FirmwareDir, err)
+	}
+	if pair == nil {
+		return fmt.Errorf("no firmware zip pair found in %s", fu.config.FirmwareDir)
+	}
+	fu.log.Infof("Force updating nRF firmware to %s", pair.Version)
+	fu.lastFlashedVersion = pair.Version
+	return fu.runStagedUpdate(pair, "updating")
 }
 
 // runStagedUpdate is the shared implementation behind PerformStagedUpdate
@@ -576,108 +485,6 @@ func (fu *FirmwareUpdater) runStageWithRetry(stage DFUStage, stageIdx, stageCoun
 		fu.setStatus("failed:dfu")
 	}
 	return fmt.Errorf("stage %s exhausted %d attempts: %w", stage.Label, maxAttempts, lastErr)
-}
-
-// PerformUpdate is the legacy single-zip entry point. New code should call
-// PerformStagedUpdate with a ZipPair so the bootloader-vs-application split
-// logic runs. This shim exists so the redis force-update command and any
-// out-of-tree callers keep working until they're migrated.
-func (fu *FirmwareUpdater) PerformUpdate(firmwarePath string) error {
-	// If the caller handed us one of the new split zips, promote it to a
-	// pair and run the staged flow.
-	base := filepath.Base(firmwarePath)
-	if m := dfuZipPattern.FindStringSubmatch(base); m != nil {
-		prefix, version := m[1], m[3]
-		dir := filepath.Dir(firmwarePath)
-		pair := &ZipPair{
-			Version: version,
-			BLPath:  filepath.Join(dir, prefix+"-bl-"+version+".zip"),
-			AppPath: filepath.Join(dir, prefix+"-app-"+version+".zip"),
-		}
-		if fileExists(pair.BLPath) && fileExists(pair.AppPath) {
-			return fu.PerformStagedUpdate(pair)
-		}
-		fu.log.Warnf("PerformUpdate: %s missing its sibling, falling back to single-zip flash", firmwarePath)
-	}
-
-	// Fallback: the caller passed a zip we can't interpret as a pair (a
-	// legacy -full- zip, for example). Flash it as one shot without version
-	// decisions. This path is only used for backward compatibility and will
-	// be removed once all callers use staged updates.
-	return fu.legacyPerformUpdate(firmwarePath)
-}
-
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
-// legacyPerformUpdate is the pre-split flash path: stop subscriptions, enter
-// DFU, flash one zip, reconnect. Used only for force-update commands that
-// haven't been migrated to the staged flow.
-func (fu *FirmwareUpdater) legacyPerformUpdate(firmwarePath string) error {
-	fu.log.Infof("Starting firmware update with %s", firmwarePath)
-	fu.setStatus("updating")
-
-	fu.addDFUInhibit(fmt.Sprintf("flashing nRF52 firmware from %s", filepath.Base(firmwarePath)))
-	defer fu.removeDFUInhibit()
-
-	// take exclusive port ownership from the link manager, then settle the
-	// wire at 115200 (DFU bootloader talks 115200 only); ownership is returned
-	// via ReconnectUSock (Resume) on every exit path
-	fu.service.Link().Suspend()
-	if err := fu.service.EnsureLinkBaud(115200); err != nil {
-		fu.log.Warnf("Failed to downshift link baud before DFU (continuing anyway): %v", err)
-	}
-
-	fu.log.Infof("Stopping nRF data stream...")
-	if err := writeUARTMessage(fu.service.GetUSock(), ble.TypeDataStream, ble.TypeDataStreamEnable, 0); err != nil {
-		fu.log.Warnf("Failed to stop data stream (continuing anyway): %v", err)
-	}
-	time.Sleep(200 * time.Millisecond)
-
-	fu.log.Infof("Stopping Redis subscriptions...")
-	fu.service.StopSubscriptions()
-
-	fu.log.Infof("Closing serial connection...")
-	if err := fu.service.CloseUSock(); err != nil {
-		fu.log.Errorf("Failed to close serial connection: %v", err)
-	}
-	time.Sleep(500 * time.Millisecond)
-
-	fu.log.Infof("Entering DFU mode...")
-	if err := fu.enterDFUMode(); err != nil {
-		fu.setStatus("failed:nrfupdate")
-		fu.service.SetFault(FaultFirmwareUpdate, fmt.Sprintf("DFU mode entry failed: %v", err))
-		fu.attemptReconnect()
-		return fmt.Errorf("failed to enter DFU mode: %w", err)
-	}
-
-	fu.log.Infof("Running Nordic DFU...")
-	if err := fu.runNordicDFU(firmwarePath); err != nil {
-		fu.setStatus("failed:dfu")
-		fu.service.SetFault(FaultFirmwareUpdate, fmt.Sprintf("Nordic DFU failed: %v", err))
-		fu.attemptReconnect()
-		return fmt.Errorf("DFU failed: %w", err)
-	}
-
-	fu.log.Infof("Waiting for nRF to reboot...")
-	time.Sleep(20 * time.Second)
-
-	fu.log.Infof("Reconnecting to nRF...")
-	if err := fu.service.ReconnectUSock(); err != nil {
-		fu.setStatus("failed:reconnect")
-		fu.service.SetFault(FaultFirmwareUpdate, fmt.Sprintf("reconnect after update failed: %v", err))
-		return fmt.Errorf("failed to reconnect after update: %w", err)
-	}
-
-	fu.log.Infof("Restarting Redis subscriptions...")
-	fu.service.SubscribeToRedisChannels()
-
-	fu.service.ClearFault(FaultFirmwareUpdate)
-	fu.setStatus("success")
-	fu.log.Infof("Firmware update completed successfully")
-	return nil
 }
 
 // enterDFUMode runs nrfupdate.py to put the nRF into DFU mode.
