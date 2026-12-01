@@ -193,6 +193,10 @@ func TestV2StatGetCreateReplaceAndMkdir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, name), old, 0640); err != nil {
 		t.Fatal(err)
 	}
+	// WriteFile is subject to the umask; the replacement must keep this mode.
+	if err := os.Chmod(filepath.Join(root, name), 0640); err != nil {
+		t.Fatal(err)
+	}
 	writer := &testWriter{frames: make(chan testFrame, 512)}
 	s := New(func() Writer { return writer }, nil, Hooks{})
 	t.Cleanup(s.Close)
