@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/librescoot/bluetooth-service/pkg/logger"
@@ -703,45 +704,49 @@ func TestInstallFeedbackTimeoutReleasesInstalling(t *testing.T) {
 }
 
 func TestInhibitorTimeoutIsRearmedByInstallActivity(t *testing.T) {
-	previousInhibitor, previousFeedback := inhibitorTimeout, installFeedbackTimeout
-	inhibitorTimeout = 60 * time.Millisecond
-	installFeedbackTimeout = 300 * time.Millisecond
-	t.Cleanup(func() {
-		inhibitorTimeout = previousInhibitor
-		installFeedbackTimeout = previousFeedback
+	// Fake time: the timers and sleeps below run on the synctest clock, so the
+	// rearm intervals are exact regardless of scheduler load.
+	synctest.Test(t, func(t *testing.T) {
+		previousInhibitor, previousFeedback := inhibitorTimeout, installFeedbackTimeout
+		inhibitorTimeout = 60 * time.Millisecond
+		installFeedbackTimeout = 300 * time.Millisecond
+		t.Cleanup(func() {
+			inhibitorTimeout = previousInhibitor
+			installFeedbackTimeout = previousFeedback
+		})
+
+		r, fw, _, _ := newTestReceiver(t)
+		r.mu.Lock()
+		r.state = stateInstalling
+		r.installComp = ComponentDBC
+		r.lastPhase = PhaseInstalling
+		r.armInstallFeedbackLocked()
+		r.armInhibitorTimeoutLocked()
+		r.mu.Unlock()
+
+		for i := 0; i < 6; i++ {
+			time.Sleep(20 * time.Millisecond)
+			r.onInstallField("dbc", "install-progress:dbc", "10")
+		}
+
+		r.mu.Lock()
+		state, phase := r.state, r.lastPhase
+		r.mu.Unlock()
+		if state != stateInstalling || phase != PhaseInstalling {
+			t.Fatalf("install ended during ongoing activity: state=%v phase=%#x", state, phase)
+		}
+		if fw.hasOp(OpInstallProgress, func(f []byte) bool { return f[1] == PhaseIdle }) {
+			t.Fatal("ongoing install activity was reported as idle")
+		}
+
+		r.onInstallField("dbc", "status:dbc", "pending-reboot")
+		r.mu.Lock()
+		state, phase = r.state, r.lastPhase
+		r.mu.Unlock()
+		if state != stateIdle || phase != PhasePendingReboot {
+			t.Fatalf("terminal status not retained: state=%v phase=%#x", state, phase)
+		}
 	})
-
-	r, fw, _, _ := newTestReceiver(t)
-	r.mu.Lock()
-	r.state = stateInstalling
-	r.installComp = ComponentDBC
-	r.lastPhase = PhaseInstalling
-	r.armInstallFeedbackLocked()
-	r.armInhibitorTimeoutLocked()
-	r.mu.Unlock()
-
-	for i := 0; i < 6; i++ {
-		time.Sleep(20 * time.Millisecond)
-		r.onInstallField("dbc", "install-progress:dbc", "10")
-	}
-
-	r.mu.Lock()
-	state, phase := r.state, r.lastPhase
-	r.mu.Unlock()
-	if state != stateInstalling || phase != PhaseInstalling {
-		t.Fatalf("install ended during ongoing activity: state=%v phase=%#x", state, phase)
-	}
-	if fw.hasOp(OpInstallProgress, func(f []byte) bool { return f[1] == PhaseIdle }) {
-		t.Fatal("ongoing install activity was reported as idle")
-	}
-
-	r.onInstallField("dbc", "status:dbc", "pending-reboot")
-	r.mu.Lock()
-	state, phase = r.state, r.lastPhase
-	r.mu.Unlock()
-	if state != stateIdle || phase != PhasePendingReboot {
-		t.Fatalf("terminal status not retained: state=%v phase=%#x", state, phase)
-	}
 }
 
 func TestInstallRefusalReportedImmediately(t *testing.T) {
