@@ -6,6 +6,7 @@ import (
 	"log"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/librescoot/bluetooth-service/pkg/ble"
@@ -29,6 +30,7 @@ func TestExtendedPayloadsAreRedactedFromLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.HandleUSockMessage(byte(uint16(ble.TypeExtended)&0xff), &usock.Payload{Data: payload})
+	flushExtendedCommands(service)
 	service.sendExtendedResponse("cloud-pairing:code:" + secret)
 
 	logs := output.String()
@@ -355,5 +357,62 @@ func TestParseNavStop(t *testing.T) {
 				t.Errorf("stop = %+v want %+v", got, tt.want)
 			}
 		})
+	}
+}
+
+// flushExtendedCommands waits until every extended command queued so far has run.
+func flushExtendedCommands(s *Service) {
+	done := make(chan struct{})
+	s.queueExtendedCommand(func() { close(done) })
+	<-done
+}
+
+func TestBlockedExtendedCommandDoesNotDelayStateFrames(t *testing.T) {
+	mock := &mockUSOCK{}
+	s := &Service{
+		usock:            mock,
+		log:              logger.NewLogger(nil, logger.LogLevelNone),
+		hostSessionAckCh: make(chan hostSessionAck, 4),
+	}
+	extended, err := cbor.Marshal(map[uint16]map[uint16]string{
+		uint16(ble.TypeExtended): {uint16(ble.TypeExtendedCommand): "unknown:command"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ackKey := uint16(ble.TypeBLEVersion) + uint16(ble.TypeBLEVersionHostSession)
+	state, err := cbor.Marshal(map[uint16]map[uint16][]int32{
+		uint16(ble.TypeBLEVersion): {ackKey: {hostSessionProtocolVersion, hostCapExternalTemperature, 7}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The extended handler blocks sending its response until the lock is released.
+	s.extRespMu.Lock()
+	handled := make(chan struct{})
+	go func() {
+		s.HandleUSockMessage(0x00, &usock.Payload{Data: extended})
+		s.HandleUSockMessage(0x00, &usock.Payload{Data: state})
+		close(handled)
+	}()
+	select {
+	case <-handled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("state frame waited for the blocked extended command")
+	}
+	select {
+	case ack := <-s.hostSessionChannel():
+		if ack.nonce != 7 {
+			t.Fatalf("unexpected acknowledgment: %+v", ack)
+		}
+	default:
+		t.Fatal("state frame was not handled")
+	}
+
+	s.extRespMu.Unlock()
+	flushExtendedCommands(s)
+	if len(mock.messages) != 1 {
+		t.Fatalf("extended response not sent after unblocking: %d messages", len(mock.messages))
 	}
 }

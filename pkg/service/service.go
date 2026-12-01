@@ -89,6 +89,9 @@ type Service struct {
 	extRespMu       sync.Mutex
 	lastExtRespTime time.Time
 
+	extCmdOnce  sync.Once
+	extCmdQueue chan func()
+
 	smsMu         sync.Mutex
 	smsSnapshot   *smsSnapshot
 	smsGeneration uint64

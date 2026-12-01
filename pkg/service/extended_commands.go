@@ -74,6 +74,37 @@ func (s *Service) handleExtendedCommandMessage(msgType ble.MessageType, absSubTy
 	}
 }
 
+// extCommandQueueLen bounds extended commands waiting for their worker. When
+// it is full the newest command is dropped and the phone gets no response.
+const extCommandQueueLen = 32
+
+// queueExtendedCommand runs extended commands in arrival order on their own
+// worker. Their RPC and Redis calls can wait for seconds and responses are
+// paced, so on the USOCK dispatch worker they would delay state and link
+// frames and could trip the link keepalive.
+func (s *Service) queueExtendedCommand(run func()) {
+	s.extCmdOnce.Do(func() {
+		s.extCmdQueue = make(chan func(), extCommandQueueLen)
+		go s.runExtendedCommands(s.extCmdQueue)
+	})
+	select {
+	case s.extCmdQueue <- run:
+	default:
+		s.log.Warnf("Extended command queue full; dropping command")
+	}
+}
+
+func (s *Service) runExtendedCommands(queue <-chan func()) {
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case run := <-queue:
+			run()
+		}
+	}
+}
+
 func extendedMessageCategory(message string) string {
 	category, _, _ := strings.Cut(message, ":")
 	switch category {

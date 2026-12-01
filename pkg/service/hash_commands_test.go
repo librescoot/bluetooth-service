@@ -367,6 +367,7 @@ func TestHashDispatchCapabilitiesAndRedaction(t *testing.T) {
 		}
 		s.HandleUSockMessage(byte(uint16(ble.TypeExtended)&0xff), &usock.Payload{Data: payload})
 	}
+	flushExtendedCommands(s)
 	logs := output.String()
 	for _, private := range []string{secret, "battery:0", "serial-number", "1234abcd", base64.RawURLEncoding.EncodeToString([]byte(`["` + secret + `"]`))} {
 		if strings.Contains(logs, private) {

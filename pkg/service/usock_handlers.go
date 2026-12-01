@@ -219,7 +219,10 @@ func (s *Service) HandleUSockMessage(frameID byte, payload *usock.Payload) {
 			case ble.TypeAccelerometer:
 				s.handleAccelerometerMessage(relativeSubType, value)
 			case ble.TypeExtended:
-				s.handleExtendedCommandMessage(msgType, absSubTypeKey, value, receiptValue(payload))
+				key, receipt := absSubTypeKey, receiptValue(payload)
+				s.queueExtendedCommand(func() {
+					s.handleExtendedCommandMessage(msgType, key, value, receipt)
+				})
 			case ble.TypeLink:
 				s.link.HandleLinkMessage(absSubTypeKey, value)
 			case 0x0000: // Handle generic event messages
