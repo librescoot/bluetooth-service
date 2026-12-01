@@ -385,7 +385,7 @@ func (fu *FirmwareUpdater) runStagedUpdate(pair *ZipPair, initialStatus string) 
 			info.Version, info.ImageType, info.Addr, info.Length)
 	}
 
-	plan := BuildDFUPlan(pair, currentBL, blTarget.FwVersion, appTarget.FwVersion)
+	plan := BuildDFUPlan(pair, currentBL, blTarget.FwVersion)
 	fu.log.Infof("DFU plan: %s", plan.Summary())
 
 	// Execute each stage. Between stages the nRF reboots out of DFU mode
