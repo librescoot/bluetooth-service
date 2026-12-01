@@ -7,7 +7,7 @@ The Bluetooth Service connects the vehicle's nRF52 controller to the Librescoot 
 
 - Synchronizes vehicle, battery, mileage, firmware, navigation, USB, and power-management state between Redis/Valkey and the nRF52.
 - Handles controller-originated BLE actions, including pairing, lock and vehicle state, keycard, navigation, alarm, time, USB, settings, power-management, and LTC charger requests.
-- Consumes commands from the `scooter:ble` queue for advertising, bonding, LTC control, data-stream synchronization, and firmware-update requests.
+- Consumes commands from the `scooter:bluetooth` queue for advertising, bonding, LTC control, data-stream synchronization, and firmware-update requests.
 - Performs nRF52 firmware discovery and optional startup/forced updates from its firmware directory.
 - Receives BLE OTA bundles, stages them, and hands MDB or DBC artifacts to the update path.
 - Reports serial and nRF initialization faults through Redis/Valkey.
@@ -21,12 +21,16 @@ missing decoder, or timeout returns `false`. The query does not power on the DBC
 
 The service starts a serial USOCK connection and Redis/Valkey hash watchers. It subscribes to `vehicle`, `battery:0`, `battery:1`, `power-manager`, `engine-ecu`, `system`, `ble`, `navigation`, `usb`, and `keycard`; initial state is synchronized when the watchers start. Baud negotiation is deferred until nRF initialization completes. Failed initialization writes are reported as errors.
 
-It processes these Redis/Valkey list commands on `scooter:ble`:
+It processes these Redis/Valkey list commands on `scooter:bluetooth`:
 
 - `advertising-start-with-whitelisting`, `advertising-restart-no-whitelisting`, and `advertising-stop`
 - `delete-bond`, `delete-all-bonds`, and `remove`
 - `ltc-enable`, `ltc-disable`, `ltc-force-enable`, `ltc-force-disable`, and `ltc-status`
 - `data-stream-sync` and `firmware-update`
+
+`firmware-update` flashes the newest matching `-bl-`/`-app-` zip pair in the
+firmware directory without comparing it to the running version, so it can
+also reflash or downgrade. It is ignored while another nRF update is running.
 
 BLE extended-command requests are topic-prefixed strings. The implementation supports navigation, keycard, USB mode, time, settings, status, alarm, LTC, BLE bond removal, power-management, DBC power, and capability queries. Generic settings reads and writes use the `settings:schema` value published by the settings service; writes reject unknown or read-only keys and validate the schema types that the service understands. Clients should use the `cap` query rather than hard-code the available extended-command set. The full `cap:ext:...` registry is also published to the local Redis `system` hash as `capabilities` at startup and refreshed on `cap:ext` queries. `nav=2` advertises multi-hop navigation; a missing registry or a different nav version must not enable route controls.
 
