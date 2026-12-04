@@ -113,17 +113,6 @@ func TestShutdownWaitsForReconnectBeforeDisablingStream(t *testing.T) {
 	}
 }
 
-func rtcPayload(t *testing.T, messageType ble.MessageType, key uint16, value interface{}) *usock.Payload {
-	t.Helper()
-	data, err := cbor.Marshal(map[uint16]map[uint16]interface{}{
-		uint16(messageType): {key: value},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &usock.Payload{ID: byte(messageType), Data: data, Size: len(data)}
-}
-
 func rtcReplyPayload(t *testing.T, token uint64, value interface{}) *usock.Payload {
 	t.Helper()
 	data, err := cbor.Marshal(map[uint16]map[uint16]interface{}{
