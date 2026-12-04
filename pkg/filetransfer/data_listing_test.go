@@ -154,7 +154,8 @@ func TestDirectoryMutationBetweenPagesReturnsChanged(t *testing.T) {
 	dir, _ := openRootAndResolve(t, server, writer, "a.txt", 1)
 	first := Request{Version: Version2, Op: OpListDir, ID: 10, Budget: 244, DirectoryID: dir, Cursor: 0}
 	server.HandleControl(EncodeRequest(first))
-	if body := message(t, writer, first.ID); body[0] != RespListDir || string(body[28:]) != "a.txt" {
+	// Entries come in directory order, which depends on the filesystem.
+	if body := message(t, writer, first.ID); body[0] != RespListDir || (string(body[28:]) != "a.txt" && string(body[28:]) != "b.txt") {
 		t.Fatalf("first page %x", body)
 	}
 	if err := os.WriteFile(filepath.Join(root, "c.txt"), []byte("c"), 0600); err != nil {
