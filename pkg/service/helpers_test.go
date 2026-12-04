@@ -53,10 +53,10 @@ func TestBatteryStateToString(t *testing.T) {
 
 func TestVehicleStateToInt(t *testing.T) {
 	tests := []struct {
-		name      string
-		state     string
-		expected  int
-		expectOk  bool
+		name     string
+		state    string
+		expected int
+		expectOk bool
 	}{
 		// Stand-by state
 		{"stand-by state", "stand-by", 0, true},
