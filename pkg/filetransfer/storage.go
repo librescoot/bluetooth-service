@@ -59,10 +59,10 @@ type storedFile struct {
 
 func (f *storedFile) close() {
 	if f.file != nil {
-		f.file.Close()
+		_ = f.file.Close()
 	}
 	if f.root != nil && !f.borrowedRoot {
-		f.root.Close()
+		_ = f.root.Close()
 	}
 }
 
@@ -172,7 +172,7 @@ func (s Store) read(name string, check func() error) (*storedFile, error) {
 	}
 	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		root.Close()
+		_ = root.Close()
 		return nil, err
 	}
 	result := &storedFile{root: root, file: f, check: check}
@@ -229,7 +229,7 @@ func (s Store) write(req Request, check func() error) (*storedFile, uint64, erro
 				_ = json.Unmarshal(data, &existing)
 			}
 		}
-		sc.Close()
+		_ = sc.Close()
 	}
 	resume := existing == expected
 	var fs syscall.Statfs_t
@@ -276,7 +276,7 @@ func (s Store) write(req Request, check func() error) (*storedFile, uint64, erro
 	syncErr := sc.Sync()
 	closeErr := sc.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
-		root.Remove(temp)
+		_ = root.Remove(temp)
 		return fail(err)
 	}
 	if err := root.Rename(temp, scPath); err != nil {

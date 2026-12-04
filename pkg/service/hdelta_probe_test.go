@@ -37,7 +37,7 @@ func TestProbeHdelta(t *testing.T) {
 			if len(nonce) != 32 {
 				t.Fatalf("nonce %q", nonce)
 			}
-			mr.Set("ota:hdelta-probe:"+tc.component+":"+nonce, tc.value)
+			_ = mr.Set("ota:hdelta-probe:"+tc.component+":"+nonce, tc.value)
 			if got := <-done; got != tc.want {
 				t.Fatalf("got %v want %v", got, tc.want)
 			}

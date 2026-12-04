@@ -36,7 +36,7 @@ func startDestinationServer(t *testing.T, mr *miniredis.Miniredis,
 func startCallServer(t *testing.T, mr *miniredis.Miniredis, channel string, handler func(env destinationEnvelope) []byte) chan destinationEnvelope {
 	t.Helper()
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { rdb.Close() })
+	t.Cleanup(func() { _ = rdb.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
@@ -74,7 +74,7 @@ func newDestinationService(t *testing.T, mr *miniredis.Miniredis) *Service {
 	if err != nil {
 		t.Fatalf("ipc.New: %v", err)
 	}
-	t.Cleanup(func() { client.Close() })
+	t.Cleanup(func() { _ = client.Close() })
 
 	return &Service{
 		destIPC: client,

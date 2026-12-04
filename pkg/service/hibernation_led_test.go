@@ -60,7 +60,7 @@ func TestHibernationLEDRequiresCapability(t *testing.T) {
 func TestHibernationLEDReadFailureDisablesRetention(t *testing.T) {
 	s, _ := newVersionPushService(t)
 	s.link = &LinkManager{caps: ble.LinkCapHibernationLED}
-	s.ipc.Raw().Close()
+	_ = s.ipc.Raw().Close()
 	if err := s.syncHibernationLED(); err == nil {
 		t.Fatal("expected Redis error")
 	}

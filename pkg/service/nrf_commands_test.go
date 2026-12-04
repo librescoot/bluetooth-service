@@ -28,7 +28,7 @@ func newVersionPushService(t *testing.T) (*Service, *miniredis.Miniredis) {
 	if err != nil {
 		t.Fatalf("ipc.New: %v", err)
 	}
-	t.Cleanup(func() { client.Close() })
+	t.Cleanup(func() { _ = client.Close() })
 
 	return &Service{
 		ipc:   client,

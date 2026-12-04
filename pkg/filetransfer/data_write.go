@@ -100,7 +100,7 @@ func (s *Server) beginDataWrite(req Request, path string, check func() error) (*
 		return nil, 0, err
 	}
 	if err := f.Chmod(0600); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, 0, err
 	}
 	info, err := f.Stat()
@@ -109,7 +109,7 @@ func (s *Server) beginDataWrite(req Request, path string, check func() error) (*
 		st, statOK = info.Sys().(*syscall.Stat_t)
 	}
 	if err != nil || !info.Mode().IsRegular() || !statOK || int(st.Uid) != os.Geteuid() || info.Size() < 0 || uint64(info.Size()) > req.Size {
-		f.Close()
+		_ = f.Close()
 		return nil, 0, os.ErrPermission
 	}
 	offset := uint64(info.Size())
@@ -117,7 +117,7 @@ func (s *Server) beginDataWrite(req Request, path string, check func() error) (*
 	if fs.Bavail*uint64(fs.Bsize) < req.Size-offset+freeMargin {
 		err := reclaimDataSpace(s.dataRoot, s.dataPath, filepath.Base(stage), req.Size-offset+freeMargin, fs.Bavail*uint64(fs.Bsize))
 		if err != nil {
-			f.Close()
+			_ = f.Close()
 			if newStage {
 				_ = s.dataRoot.Remove(stage)
 			}
@@ -125,7 +125,7 @@ func (s *Server) beginDataWrite(req Request, path string, check func() error) (*
 		}
 	}
 	if err := f.Truncate(int64(offset)); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, 0, err
 	}
 	stored := &storedFile{file: f, info: FileInfo{Name: filepath.Base(path), Size: req.Size, Hash: req.Hash}, check: check, isData: true, targetPath: path, stagePath: stage, intent: req.Intent, oldSize: req.OldSize, oldHash: req.OldHash, oldIdentity: oldIdentity, oldUID: oldUID, oldGID: oldGID, oldMode: oldMode}
@@ -332,7 +332,7 @@ func (f *storedFile) commitData() error {
 			return errChanged
 		}
 		oldHash, hashErr := digest(old, f.oldSize, f.check)
-		old.Close()
+		_ = old.Close()
 		if hashErr != nil {
 			return hashErr
 		}

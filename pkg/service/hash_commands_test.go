@@ -145,11 +145,11 @@ func TestHashReadErrorsAndValueBounds(t *testing.T) {
 		}
 	}
 	s, mr := newVersionPushService(t)
-	mr.Set("battery:0", "not a hash")
+	_ = mr.Set("battery:0", "not a hash")
 	if got := s.hashResponse("read:1234abcd:20:battery:0/present"); got != "r:x:1234abcd:redis" {
 		t.Fatal(got)
 	}
-	s.ipc.Raw().Close()
+	_ = s.ipc.Raw().Close()
 	if got := s.hashResponse("read:1234abcd:20:battery:1/present"); got != "r:x:1234abcd:redis" {
 		t.Fatal(got)
 	}

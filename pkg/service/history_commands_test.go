@@ -39,7 +39,7 @@ func TestHistoryChunkAtSmallMTU(t *testing.T) {
 func TestHistoryRPCDisconnectDropsLateResponse(t *testing.T) {
 	s, mr := newVersionPushService(t)
 	s.destIPC = s.ipc
-	mr.Set("trip:history:ready", "1")
+	_ = mr.Set("trip:history:ready", "1")
 	release := make(chan struct{})
 	requests := startCallServer(t, mr, "trip:history:rpc", func(env destinationEnvelope) []byte {
 		<-release
@@ -97,7 +97,7 @@ func TestHistoryDisconnectDropsQueuedChunk(t *testing.T) {
 func TestHistoryRPCSnapshot(t *testing.T) {
 	s, mr := newVersionPushService(t)
 	s.destIPC = s.ipc
-	mr.Set("trip:history:ready", "1")
+	_ = mr.Set("trip:history:ready", "1")
 	requests := startCallServer(t, mr, "trip:history:rpc", func(env destinationEnvelope) []byte {
 		return []byte(`{"ok":true,"payload":{"trips":[{"id":"abc"}]}}`)
 	})
