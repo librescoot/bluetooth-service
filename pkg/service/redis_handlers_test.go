@@ -537,13 +537,16 @@ func TestUpdatePowerManagementState(t *testing.T) {
 				t.Fatalf("UpdatePowerManagementState(%q) returned error: %v", tt.state, err)
 			}
 
-			// State message is always the first one written. Hibernating and
-			// running/suspending-imminent states send a trailing data-stream
-			// command after the state message.
-			if len(mock.messages) == 0 {
-				t.Fatalf("Expected messages but got none")
+			// The state frame comes first, except that suspending disables the
+			// data stream ahead of it: the ACK to the state releases the suspend.
+			stateIndex := 0
+			if tt.state == "suspending" {
+				stateIndex = 1
 			}
-			msgData := mock.messages[0].data
+			if len(mock.messages) <= stateIndex {
+				t.Fatalf("got %d messages, want more than %d", len(mock.messages), stateIndex)
+			}
+			msgData := mock.messages[stateIndex].data
 
 			msg, err := decodeCBORMessage(msgData)
 			if err != nil {
@@ -579,9 +582,9 @@ func TestUpdatePowerManagementStateDataStreamGating(t *testing.T) {
 		expectEnable        uint16
 	}{
 		{"running enables stream", "running", true, 1},
-		{"suspending-imminent disables stream", "suspending-imminent", true, 0},
+		{"suspending-imminent does not toggle", "suspending-imminent", false, 0},
 		{"suspending-pending does not toggle", "suspending-pending", false, 0},
-		{"suspending does not toggle", "suspending", false, 0},
+		{"suspending disables stream", "suspending", true, 0},
 		{"reboot-imminent does not toggle", "reboot-imminent", false, 0},
 	}
 
