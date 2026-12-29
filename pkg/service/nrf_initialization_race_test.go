@@ -12,9 +12,9 @@ import (
 	"github.com/librescoot/bluetooth-service/pkg/usock"
 )
 
-// replyToVersionRequest answers like the firmware: the version string and the
-// host-session acknowledgment share one frame.
-func replyToVersionRequest(s *Service, version string, hello []int32) {
+// versionReply encodes the firmware's answer to a version request: the version
+// string and the host-session acknowledgment share one frame.
+func versionReply(version string, hello []int32) []byte {
 	base := uint16(ble.TypeBLEVersion)
 	data, err := cbor.Marshal(map[uint16]map[uint16]any{base: {
 		base + uint16(ble.TypeBLEVersionString):      version,
@@ -23,7 +23,12 @@ func replyToVersionRequest(s *Service, version string, hello []int32) {
 	if err != nil {
 		panic(err)
 	}
-	s.HandleUSockMessage(byte(base&0xff), &usock.Payload{ID: byte(base & 0xff), Data: data})
+	return data
+}
+
+func replyToVersionRequest(s *Service, version string, hello []int32) {
+	frameID := byte(ble.TypeBLEVersion & 0xff)
+	s.HandleUSockMessage(frameID, &usock.Payload{ID: frameID, Data: versionReply(version, hello)})
 }
 
 type initInterruptUSOCK struct {

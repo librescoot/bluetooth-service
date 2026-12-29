@@ -202,3 +202,10 @@ func (v *FirmwareVersion) Compare(other *FirmwareVersion) int {
 
 	return 0
 }
+
+// sameFirmwareVersion reports whether neither version would replace the other.
+func sameFirmwareVersion(a, b string) bool {
+	va, errA := ParseFirmwareVersion(a)
+	vb, errB := ParseFirmwareVersion(b)
+	return errA == nil && errB == nil && !va.IsNewerThan(vb) && !vb.IsNewerThan(va)
+}
