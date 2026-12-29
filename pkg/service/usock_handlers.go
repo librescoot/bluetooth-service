@@ -440,17 +440,13 @@ func (s *Service) handleBLEVersionMessage(msgType ble.MessageType, absSubTypeKey
 		if versionStr, ok := convertToString(value); ok {
 			s.log.Infof("Detected firmware version: %s", versionStr)
 
-			// Signal InitializeNRF52's handshake wait; clear FaultNRFInit
-			// so a late-arriving version after a handshake-timeout self-heals
-			// the fault state.
+			// Signal before clearing: InitializeNRF52 checks the channel after
+			// raising the fault, so a reply that races the timeout still clears it.
 			select {
-			case s.versionRxCh <- struct{}{}:
+			case s.versionRxCh <- versionStr:
 			default:
 			}
-			s.nrfVersionMu.Lock()
-			s.nrfVersionSeen = true
 			s.ClearFault(FaultNRFInit)
-			s.nrfVersionMu.Unlock()
 
 			// Write version to Redis immediately (before compatibility check)
 			if err := s.ipc.Hash(KeyFirmwareVersion).Set("nrf-fw-version", versionStr); err != nil {

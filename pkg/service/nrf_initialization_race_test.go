@@ -55,7 +55,7 @@ func (m *initInterruptUSOCK) WriteWithFrameID(_ byte, data []byte) error {
 			if err := cbor.Unmarshal(raw, &hello); err != nil {
 				return err
 			}
-			replyToVersionRequest(m.svc, "v2.11.0-ls", hello)
+			replyToVersionRequest(m.svc, testNRFVersion, hello)
 			if m.closeAfterHello {
 				m.closed = true
 			}
@@ -109,7 +109,7 @@ func (m *overlapUSOCK) WriteWithFrameID(_ byte, data []byte) error {
 			}
 			close(m.helloStarted)
 			<-m.releaseHello
-			replyToVersionRequest(m.svc, "v2.11.0-ls", hello)
+			replyToVersionRequest(m.svc, testNRFVersion, hello)
 		}
 	}
 	if params := message[uint16(ble.TypeLink)]; params != nil {
@@ -158,7 +158,10 @@ func TestRunningNotificationDefersBaudProbeUntilInitialization(t *testing.T) {
 	s.usock = mock
 	s.link = newLinkManager(s)
 	initDone := make(chan error, 1)
-	go func() { initDone <- s.InitializeNRF52() }()
+	go func() {
+		_, err := s.InitializeNRF52()
+		initDone <- err
+	}()
 
 	select {
 	case <-mock.helloStarted:
@@ -203,7 +206,7 @@ func TestNRFInitializationInterruptedAfterHostHandshake(t *testing.T) {
 			mock := &initInterruptUSOCK{svc: s, closeAfterHello: tc.interrupt}
 			s.usock = mock
 
-			err := s.InitializeNRF52()
+			_, err := s.InitializeNRF52()
 			if tc.interrupt {
 				if !errors.Is(err, io.ErrClosedPipe) || mock.failedWrites == 0 || mock.streamEnabled || mock.streamSynced {
 					t.Fatalf("error=%v, failed writes=%d, stream enabled=%t, synced=%t", err, mock.failedWrites, mock.streamEnabled, mock.streamSynced)

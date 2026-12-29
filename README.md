@@ -19,7 +19,7 @@ update-service and return `status:hdelta:<component>:true` only when it
 confirms that its decoder is available. An unavailable board, older updater,
 missing decoder, or timeout returns `false`. The query does not power on the DBC.
 
-The service starts a serial USOCK connection and Redis/Valkey hash watchers. It subscribes to `vehicle`, `battery:0`, `battery:1`, `power-manager`, `engine-ecu`, `system`, `ble`, `navigation`, `usb`, and `keycard`; initial state is synchronized when the watchers start. Baud negotiation is deferred until nRF initialization completes. Failed initialization writes are reported as errors.
+The service starts a serial USOCK connection and Redis/Valkey hash watchers. It subscribes to `vehicle`, `battery:0`, `battery:1`, `power-manager`, `engine-ecu`, `system`, `ble`, `navigation`, `usb`, and `keycard`; initial state is synchronized when the watchers start. Baud negotiation is deferred until nRF initialization completes. Initialization waits for the nRF to report its firmware version and retries the request for about two seconds; without an answer, or when an initialization write fails, `ble:fault` contains code 2 until a version arrives.
 
 It processes these Redis/Valkey list commands on `scooter:bluetooth`:
 

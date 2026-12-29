@@ -8,41 +8,27 @@ import (
 	"github.com/librescoot/bluetooth-service/pkg/ble"
 )
 
-// nrfHandshakeTimeout caps how long InitializeNRF52 waits for the nRF to
-// reply to the version request. The reply normally arrives in a few ms over
-// USOCK; 2 seconds is generous enough to ride out worst-case scheduling
-// latency and tight enough to surface a non-responsive nRF immediately
-// instead of leaving the service silently degraded.
-const nrfHandshakeTimeout = 2 * time.Second
+const (
+	nrfHandshakeAttempts = 4
+	// Each attempt also waits up to hostSessionAckTimeout in negotiateHostSession.
+	nrfHandshakeRetryDelay = 200 * time.Millisecond
+)
 
-// InitializeNRF52 initializes communication with the nRF52 and blocks until
-// the nRF acknowledges by emitting a BLE version frame, or until
-// nrfHandshakeTimeout elapses. A timeout is returned as an error so callers
-// (Bootstrap.startNormally, ReconnectUSock) can surface FaultNRFInit or
-// failed:reconnect as appropriate. Late-arriving versions clear the fault
-// via handleBLEVersionMessage, so a slow handshake self-heals.
-func (s *Service) InitializeNRF52() error {
+// InitializeNRF52 initializes communication with the nRF52 and returns the
+// firmware version it reports. A silent nRF still receives every init frame,
+// but the call fails and raises FaultNRFInit; the version handler clears the
+// fault as soon as a version arrives.
+func (s *Service) InitializeNRF52() (string, error) {
 	if s.link != nil {
 		s.link.holdInitialization()
 		defer s.link.releaseInitialization()
 	}
-	var initErrors []error
-
 	s.nrfInitMu.Lock()
 	defer s.nrfInitMu.Unlock()
-	s.invalidateNRFTimeRequest()
-	s.nrfVersionMu.Lock()
-	s.nrfVersionSeen = false
-	s.nrfVersionMu.Unlock()
-	s.log.Infof("Starting nRF52 initialization...")
 
-	// Drain any stale version signal from a previous handshake. The buffered
-	// channel may still hold an entry if the version handler fired between
-	// the previous wait and now (e.g. on rapid reconnects).
-	select {
-	case <-s.versionRxCh:
-	default:
-	}
+	var initErrors []error
+	s.invalidateNRFTimeRequest()
+	s.log.Infof("Starting nRF52 initialization...")
 
 	// 1. Disable data streaming
 	if err := writeUARTMessage(s.GetUSock(), ble.TypeDataStream, ble.TypeDataStreamEnable, 0); err != nil {
@@ -54,13 +40,10 @@ func (s *Service) InitializeNRF52() error {
 	time.Sleep(50 * time.Millisecond)
 
 	// 2. Request the firmware version and negotiate optional host capabilities.
-	// Firmware without HOST_SESSION support ignores the additional parameter and
-	// still returns its version string.
-	if err := s.negotiateHostSession(); err != nil {
-		s.log.Warnf(" failed to request BLE firmware version: %v", err)
-		initErrors = append(initErrors, fmt.Errorf("negotiate host session: %w", err))
-	} else {
-		s.log.Debugf("Sent Request BLE Firmware Version command")
+	version, err := s.requestNRFVersion()
+	if err != nil {
+		s.log.Warnf(" nRF52 version handshake failed: %v", err)
+		initErrors = append(initErrors, fmt.Errorf("version handshake: %w", err))
 	}
 	time.Sleep(50 * time.Millisecond)
 
@@ -106,22 +89,43 @@ func (s *Service) InitializeNRF52() error {
 	}
 
 	if err := errors.Join(initErrors...); err != nil {
-		return fmt.Errorf("nRF52 initialization: %w", err)
+		err = fmt.Errorf("nRF52 initialization: %w", err)
+		// Without a port, shutdown or a firmware update took it over mid-init.
+		if s.GetUSock() != nil {
+			s.SetFault(FaultNRFInit, err.Error())
+			// The version handler may have cleared the fault before it was raised.
+			select {
+			case <-s.versionRxCh:
+				s.ClearFault(FaultNRFInit)
+			default:
+			}
+		}
+		return "", err
 	}
+	s.log.Infof("nRF52 initialization complete")
+	return version, nil
+}
 
-	// Block until the version reply arrives or we time out. The version
-	// handler does a non-blocking send on versionRxCh on receipt; a reply
-	// that arrived during the steps above is sitting in the buffered
-	// channel and is consumed immediately here.
+// requestNRFVersion asks for the firmware version until the nRF answers.
+// Retries renegotiate the host session because a bare version request resets
+// the capabilities on the nRF. Firmware without HOST_SESSION support ignores
+// the additional parameter and still returns its version string.
+func (s *Service) requestNRFVersion() (string, error) {
 	select {
 	case <-s.versionRxCh:
-		s.log.Infof("nRF52 initialization complete")
-		return nil
-	case <-time.After(nrfHandshakeTimeout):
-		return fmt.Errorf("handshake timeout: no version response within %v", nrfHandshakeTimeout)
-	case <-s.stopCh:
-		return fmt.Errorf("handshake aborted: service stopping")
+	default:
 	}
+	for range nrfHandshakeAttempts {
+		if err := s.negotiateHostSession(); err != nil {
+			return "", err
+		}
+		select {
+		case version := <-s.versionRxCh:
+			return version, nil
+		case <-time.After(nrfHandshakeRetryDelay):
+		}
+	}
+	return "", fmt.Errorf("no version response after %d requests", nrfHandshakeAttempts)
 }
 
 // ShutdownNRF52 leaves the persistent nRF UART quiet at its 115200 boot baud

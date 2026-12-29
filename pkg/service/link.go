@@ -669,7 +669,7 @@ func (lm *LinkManager) fallbackOwned() bool {
 	}
 	lm.publishStatus()
 
-	if err := lm.svc.InitializeNRF52(); err != nil {
+	if _, err := lm.svc.InitializeNRF52(); err != nil {
 		lm.svc.log.Errorf("Link: re-initialization after fallback failed: %v", err)
 	}
 	return true

@@ -134,10 +134,8 @@ type Service struct {
 	schemaCache map[string]settingSchema
 
 	// Serialize init attempts so version replies cannot satisfy another attempt.
-	nrfInitMu      sync.Mutex
-	nrfVersionMu   sync.Mutex
-	nrfVersionSeen bool
-	versionRxCh    chan struct{}
+	nrfInitMu   sync.Mutex
+	versionRxCh chan string
 
 	// UART link manager: baud negotiation with the nRF and automatic fallback
 	link *LinkManager
@@ -179,7 +177,7 @@ func New(ipcClient *ipc.Client, destinationClient *ipc.Client, log *logger.Logge
 		userTimeRequests: make(chan userTimeRequest, 1),
 		faults:           ipcClient.NewFaultReporter("ble"),
 		hostSessionAckCh: make(chan hostSessionAck, 4),
-		versionRxCh:      make(chan struct{}, 1),
+		versionRxCh:      make(chan string, 1),
 	}
 	s.link = newLinkManager(s)
 	return s
@@ -378,7 +376,7 @@ func (s *Service) ReconnectUSock() error {
 	s.usock = sock
 	s.mu.Unlock()
 
-	if err := s.InitializeNRF52(); err != nil {
+	if _, err := s.InitializeNRF52(); err != nil {
 		return fmt.Errorf("failed to re-initialize nRF52: %w", err)
 	}
 
@@ -480,9 +478,8 @@ func (s *Service) Bootstrap() error {
 
 // startNormally is the non-recovery half of Bootstrap: opens USOCK, sets the
 // error handler, clears the serial-port fault, subscribes to Redis channels,
-// and runs the nRF init sequence. Sets the FaultNRFInit fault on init
-// failure rather than returning an error, since a bad init shouldn't prevent
-// the rest of the service from running.
+// and runs the nRF init sequence. A failed init is logged rather than returned,
+// since it shouldn't prevent the rest of the service from running.
 func (s *Service) startNormally() error {
 	s.link.holdInitialization()
 	defer s.link.releaseInitialization()
@@ -511,16 +508,8 @@ func (s *Service) startNormally() error {
 	s.SubscribeToRedisChannels()
 
 	s.log.Infof("Initializing communication with nRF52...")
-	if err := s.InitializeNRF52(); err != nil {
-		s.nrfVersionMu.Lock()
-		if !s.nrfVersionSeen {
-			s.SetFault(FaultNRFInit, fmt.Sprintf("nRF52 initialization sequence failed: %v", err))
-		}
-		s.nrfVersionMu.Unlock()
+	if _, err := s.InitializeNRF52(); err != nil {
 		s.log.Errorf("Error during nRF52 initialization sequence: %v", err)
-	} else {
-		s.ClearFault(FaultNRFInit)
-		s.log.Infof("nRF52 initialization sequence sent successfully.")
 	}
 
 	s.link.StartNegotiation()
@@ -596,7 +585,7 @@ func (s *Service) resyncAfterNRFReset() {
 	s.log.Infof("nRF reset: resyncing state to firmware")
 	s.RestartSubscriptions()
 
-	if err := s.InitializeNRF52(); err != nil {
+	if _, err := s.InitializeNRF52(); err != nil {
 		s.log.Errorf("nRF reset resync: re-initialization failed: %v", err)
 	}
 
