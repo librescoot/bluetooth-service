@@ -5,11 +5,13 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/librescoot/bluetooth-service/pkg/logger"
 	"github.com/tarm/serial"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -17,6 +19,12 @@ const (
 	SyncByte1        = 0xF6
 	SyncByte2        = 0xD9
 )
+
+// dispatchQueueLen bounds frames waiting for the ordered handler worker. When
+// it is full the read loop drops the newest frame rather than block: a blocked
+// reader would stall the inline OTA/file frames and overrun the kernel UART
+// buffer, losing bytes mid-frame instead of whole frames.
+const dispatchQueueLen = 256
 
 const (
 	StateSync1 = iota
@@ -45,9 +53,11 @@ type Frame struct {
 
 // Payload is the validated frame data delivered to the handler.
 type Payload struct {
-	ID   byte
-	Data []byte
-	Size int
+	ID            byte
+	Data          []byte
+	Size          int
+	ReceiptBootNS int64
+	ReceiptValid  bool
 }
 
 // Stats holds link-quality counters, cumulative since the port was opened.
@@ -57,25 +67,34 @@ type Stats struct {
 	SyncDiscards    uint64 // bytes discarded while hunting for the sync sequence
 	HeaderCRCFails  uint64 // frames rejected on header CRC
 	PayloadCRCFails uint64 // frames rejected on payload CRC
+	DispatchDrops   uint64 // valid frames dropped because the handler queue was full
 }
 
 type USOCK struct {
-	port         *serial.Port
-	handler      func(*Payload)
-	errorHandler func(error)
-	log          *logger.Logger
-	stopChan     chan struct{}
-	stopOnce     sync.Once
-	wg           sync.WaitGroup
-	state        State
-	frame        Frame
-	buffer       []byte
-	mu           sync.Mutex
+	port          io.ReadWriteCloser
+	handler       func(*Payload)
+	errorHandler  func(error)
+	log           *logger.Logger
+	stopChan      chan struct{}
+	stopOnce      sync.Once
+	wg            sync.WaitGroup
+	state         State
+	frame         Frame
+	buffer        []byte
+	readBootNS    int64
+	readBootValid bool
+	mu            sync.Mutex
 
-	// frame IDs whose handler runs synchronously in the read loop instead of a
-	// fresh goroutine: per-frame goroutines do not preserve ordering, which the
-	// OTA bulk-data stream depends on (out-of-order offsets force rewinds)
+	// frame IDs whose handler runs synchronously in the read loop instead of on
+	// the dispatch worker
 	syncFrameIDs map[byte]bool
+
+	// All other frames go to one FIFO worker. Frames from the nRF do not use a
+	// fixed frame ID per message type, so ordering cannot be keyed by frame ID.
+	// Handlers on this worker must not wait for another inbound frame.
+	dispatchOnce sync.Once
+	dispatch     chan *Payload
+	dropping     bool
 
 	statsMu sync.Mutex
 	stats   Stats
@@ -173,6 +192,12 @@ func (u *USOCK) WriteWithFrameID(frameID byte, data []byte) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
+	select {
+	case <-u.stopChan:
+		return fmt.Errorf("USOCK write: %w", os.ErrClosed)
+	default:
+	}
+
 	if len(data) > MaxPayloadLength {
 		return fmt.Errorf("payload size exceeds maximum length of %d bytes", MaxPayloadLength)
 	}
@@ -195,7 +220,11 @@ func (u *USOCK) WriteWithFrameID(frameID byte, data []byte) error {
 	u.log.Debugf("TX Frame: ID=0x%02x, Len=%d, HeaderCRC=0x%04x, PayloadCRC=0x%04x",
 		frame.ID, frame.PayloadLen, frame.HeaderCRC, frame.PayloadCRC)
 
-	u.log.Debugf("TX Payload: %s", hex.EncodeToString(frame.Payload))
+	// Extended commands/responses share frame ID 0x00 with other services.
+	// Redact the whole shared ID so malformed CBOR cannot bypass redaction.
+	if frame.ID != 0x00 {
+		u.log.Debugf("TX Payload: %s", hex.EncodeToString(frame.Payload))
+	}
 
 	completeFrame := make([]byte, 0, 7+len(frame.Payload)+2)
 
@@ -207,10 +236,12 @@ func (u *USOCK) WriteWithFrameID(frameID byte, data []byte) error {
 
 	completeFrame = append(completeFrame, byte(frame.PayloadCRC&0xFF), byte((frame.PayloadCRC>>8)&0xFF))
 
-	u.log.Debugf("TX Complete Frame: %s", hex.EncodeToString(completeFrame))
+	if frame.ID != 0x00 {
+		u.log.Debugf("TX Complete Frame: %s", hex.EncodeToString(completeFrame))
+	}
 
 	if _, err := u.port.Write(completeFrame); err != nil {
-		return fmt.Errorf("failed to write frame: %v", err)
+		return fmt.Errorf("failed to write frame: %w", err)
 	}
 
 	return nil
@@ -251,6 +282,8 @@ func (u *USOCK) GetStats() Stats {
 }
 
 // Close closes the USOCK connection. Idempotent — safe to call multiple times.
+// The dispatch worker is not part of wg: a handler may itself close this
+// USOCK (DFU), and Close must not wait for that handler to return.
 func (u *USOCK) Close() error {
 	var err error
 	u.stopOnce.Do(func() {
@@ -293,6 +326,10 @@ func (u *USOCK) readLoop() {
 				continue
 			}
 
+			// Capture the read before frame parsing or asynchronous dispatch can delay it.
+			var ts unix.Timespec
+			u.readBootValid = unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts) == nil
+			u.readBootNS = int64(ts.Sec)*int64(time.Second) + int64(ts.Nsec)
 			for i := 0; i < n; i++ {
 				u.processByte(buf[i])
 			}
@@ -313,10 +350,13 @@ func (u *USOCK) processByte(b byte) {
 			u.statsMu.Unlock()
 		}
 	case StateSync2:
-		if b == SyncByte2 {
+		switch b {
+		case SyncByte2:
 			u.state = StateFrameID
 			u.buffer = append(u.buffer, b)
-		} else {
+		case SyncByte1:
+			// a repeated first sync byte may itself start the frame
+		default:
 			u.state = StateSync1
 		}
 	case StateFrameID:
@@ -358,6 +398,9 @@ func (u *USOCK) processByte(b byte) {
 		u.frame.Payload = make([]byte, 0, u.frame.PayloadLen)
 		u.buffer = u.buffer[:0]
 		u.state = StatePayload
+		if u.frame.PayloadLen == 0 {
+			u.state = StatePayloadCRC1
+		}
 	case StatePayload:
 		u.frame.Payload = append(u.frame.Payload, b)
 		u.buffer = append(u.buffer, b)
@@ -385,29 +428,63 @@ func (u *USOCK) processByte(b byte) {
 
 		u.log.Debugf("RX Frame: ID=0x%02x, Len=%d, HeaderCRC=0x%04x, PayloadCRC=0x%04x",
 			u.frame.ID, u.frame.PayloadLen, u.frame.HeaderCRC, u.frame.PayloadCRC)
-		u.log.Debugf("RX Payload: %s", hex.EncodeToString(u.frame.Payload))
+		if u.frame.ID != 0x00 {
+			u.log.Debugf("RX Payload: %s", hex.EncodeToString(u.frame.Payload))
+		}
 
 		// Create a copy of the payload to avoid data races
 		payload := make([]byte, len(u.frame.Payload))
 		copy(payload, u.frame.Payload)
 
-		// Call the callback with the payload. Frame IDs registered as synchronous
-		// (OTA bulk data) are handled inline to preserve ordering; everything else
-		// keeps the historical one-goroutine-per-frame behavior.
 		if u.handler != nil {
 			p := &Payload{
-				ID:   u.frame.ID,
-				Data: payload,
-				Size: len(payload),
+				ReceiptBootNS: u.readBootNS,
+				ReceiptValid:  u.readBootValid,
+				ID:            u.frame.ID,
+				Data:          payload,
+				Size:          len(payload),
 			}
 			if u.syncFrameIDs[u.frame.ID] {
 				u.handler(p)
 			} else {
-				go u.handler(p)
+				u.enqueue(p)
 			}
 		}
 
 		u.state = StateSync1
+	}
+}
+
+func (u *USOCK) enqueue(p *Payload) {
+	u.dispatchOnce.Do(func() {
+		u.dispatch = make(chan *Payload, dispatchQueueLen)
+		go u.dispatchLoop(u.dispatch)
+	})
+	select {
+	case u.dispatch <- p:
+		if u.dropping {
+			u.dropping = false
+			u.log.Infof("RX dispatch queue drained; resumed frame delivery")
+		}
+	default:
+		if !u.dropping {
+			u.dropping = true
+			u.log.Warnf("RX dispatch queue full; dropping frames until the handler catches up")
+		}
+		u.statsMu.Lock()
+		u.stats.DispatchDrops++
+		u.statsMu.Unlock()
+	}
+}
+
+func (u *USOCK) dispatchLoop(queue <-chan *Payload) {
+	for {
+		select {
+		case <-u.stopChan:
+			return
+		case p := <-queue:
+			u.handler(p)
+		}
 	}
 }
 

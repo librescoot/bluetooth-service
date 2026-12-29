@@ -29,12 +29,14 @@ func newVersionPushService(t *testing.T) (*Service, *miniredis.Miniredis) {
 	if err != nil {
 		t.Fatalf("ipc.New: %v", err)
 	}
-	t.Cleanup(func() { client.Close() })
+	t.Cleanup(func() { _ = client.Close() })
 
 	return &Service{
-		ipc:   client,
-		usock: &mockUSOCK{},
-		log:   logger.NewLogger(nil, logger.LogLevelNone),
+		ipc:         client,
+		usock:       &mockUSOCK{},
+		log:         logger.NewLogger(nil, logger.LogLevelNone),
+		faults:      client.NewFaultReporter("ble"),
+		versionRxCh: make(chan struct{}, 1),
 	}, mr
 }
 
@@ -50,7 +52,6 @@ func TestInitializeNRF52VersionHandshake(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _ := newVersionPushService(t)
-			s.versionRxCh = make(chan struct{}, 1)
 			s.stopCh = make(chan struct{})
 			if tc.reply {
 				go func() { time.Sleep(100 * time.Millisecond); s.versionRxCh <- struct{}{} }()
@@ -63,6 +64,34 @@ func TestInitializeNRF52VersionHandshake(t *testing.T) {
 				t.Fatalf("InitializeNRF52 error = %v, want error %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestShutdownNRF52DrainsAndReplaysFinalPowerState(t *testing.T) {
+	s, mr := newVersionPushService(t)
+	mr.HSet("power-manager", "state", "hibernating-imminent")
+
+	s.ShutdownNRF52()
+
+	messages := s.usock.(*mockUSOCK).messages
+	if len(messages) < 2 {
+		t.Fatalf("shutdown sent %d frames, want final power state and stream disable", len(messages))
+	}
+	state, err := decodeCBORMessage(messages[0].data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateKey := uint16(ble.TypePowerManagement) + uint16(ble.TypePowerManagementState)
+	if got := state[uint16(ble.TypePowerManagement)][stateKey]; got != uint16(4) {
+		t.Fatalf("final power state = %v, want hibernating-imminent (4)", got)
+	}
+	stream, err := decodeCBORMessage(messages[len(messages)-1].data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamKey := uint16(ble.TypeDataStream) + uint16(ble.TypeDataStreamEnable)
+	if got := stream[uint16(ble.TypeDataStream)][streamKey]; got != uint16(0) {
+		t.Fatalf("final frame stream-enable = %v, want disabled", got)
 	}
 }
 

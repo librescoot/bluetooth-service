@@ -89,7 +89,7 @@ func TestBuildDFUPlan_BLUpdateNeeded(t *testing.T) {
 		BLPath:  "/fw/nrf-fw-bl-v2.1.0-ls.zip",
 		AppPath: "/fw/nrf-fw-app-v2.1.0-ls.zip",
 	}
-	plan := BuildDFUPlan(pair, 3, 4, 2)
+	plan := BuildDFUPlan(pair, 3, 4)
 	if len(plan.Stages) != 2 {
 		t.Fatalf("got %d stages, want 2", len(plan.Stages))
 	}
@@ -113,7 +113,7 @@ func TestBuildDFUPlan_BLAlreadyCurrent(t *testing.T) {
 		BLPath:  "/fw/nrf-fw-bl-v2.1.0-ls.zip",
 		AppPath: "/fw/nrf-fw-app-v2.1.0-ls.zip",
 	}
-	plan := BuildDFUPlan(pair, 4, 4, 2)
+	plan := BuildDFUPlan(pair, 4, 4)
 	if len(plan.Stages) != 1 {
 		t.Fatalf("got %d stages, want 1", len(plan.Stages))
 	}
@@ -131,7 +131,7 @@ func TestBuildDFUPlan_BLAheadOfTarget(t *testing.T) {
 	// Installed BL is newer than what we're shipping — skip the BL stage.
 	// App still flashes because the caller wouldn't have reached here unless
 	// the user-facing version changed.
-	plan := BuildDFUPlan(pair, 5, 4, 2)
+	plan := BuildDFUPlan(pair, 5, 4)
 	if len(plan.Stages) != 1 {
 		t.Fatalf("got %d stages, want 1", len(plan.Stages))
 	}

@@ -193,6 +193,10 @@ func TestV2StatGetCreateReplaceAndMkdir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, name), old, 0640); err != nil {
 		t.Fatal(err)
 	}
+	// WriteFile is subject to the umask; the replacement must keep this mode.
+	if err := os.Chmod(filepath.Join(root, name), 0640); err != nil {
+		t.Fatal(err)
+	}
 	writer := &testWriter{frames: make(chan testFrame, 512)}
 	s := New(func() Writer { return writer }, nil, Hooks{})
 	t.Cleanup(s.Close)
@@ -239,7 +243,7 @@ func TestV2StatGetCreateReplaceAndMkdir(t *testing.T) {
 	_, absent := openRootAndResolve(t, s, writer, "new.txt", 40)
 	createData := []byte("new")
 	create := Request{Version: Version2, Op: OpPutNode, ID: 41, Budget: 20, NodeID: absent, Intent: IntentCreate, Chunk: 8, Size: 3, Hash: sha256.Sum256(createData)}
-	sid, offset = startSession(t, s, writer, create)
+	sid, _ = startSession(t, s, writer, create)
 	s.HandleData(EncodeData(sid, 0, createData))
 	message(t, writer, 41)
 	s.HandleControl(EncodeRequest(Request{Version: Version2, Op: OpComplete, ID: 41, Budget: 20, Session: sid}))
@@ -310,14 +314,5 @@ func TestV2SymlinkAndStagingConfinement(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outside, "secret")); err != nil {
 		t.Fatal(err)
-	}
-}
-func messageNoop(t *testing.T, w *testWriter) []byte {
-	t.Helper()
-	select {
-	case f := <-w.frames:
-		return f.data
-	default:
-		return nil
 	}
 }

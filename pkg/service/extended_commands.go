@@ -1,8 +1,9 @@
 package service
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -14,7 +15,7 @@ import (
 
 // handleExtendedCommandMessage handles commands from the EXTENDED service (0x0400).
 // Commands arrive as strings from the phone app via nRF, prefixed by topic.
-func (s *Service) handleExtendedCommandMessage(msgType ble.MessageType, absSubTypeKey uint16, value interface{}) {
+func (s *Service) handleExtendedCommandMessage(msgType ble.MessageType, absSubTypeKey uint16, value interface{}, receipt int64) {
 	cmdStr, ok := value.(string)
 	if !ok {
 		if cmdBytes, ok := value.([]byte); ok {
@@ -36,11 +37,11 @@ func (s *Service) handleExtendedCommandMessage(msgType ble.MessageType, absSubTy
 	} else if strings.HasPrefix(cmdStr, "service-mode:") {
 		s.handleServiceModeCommand(strings.TrimPrefix(cmdStr, "service-mode:"))
 	} else if strings.HasPrefix(cmdStr, "time:") {
-		s.handleTimeCommand(strings.TrimPrefix(cmdStr, "time:"))
+		s.handleTimeCommand(strings.TrimPrefix(cmdStr, "time:"), receipt)
 	} else if strings.HasPrefix(cmdStr, "config:") {
 		s.handleConfigCommand(strings.TrimPrefix(cmdStr, "config:"))
-	} else if strings.HasPrefix(cmdStr, "battery:") {
-		s.handleBatteryCommand(strings.TrimPrefix(cmdStr, "battery:"))
+	} else if strings.HasPrefix(cmdStr, "hash:") {
+		s.handleHashCommand(strings.TrimPrefix(cmdStr, "hash:"))
 	} else if strings.HasPrefix(cmdStr, "status:") {
 		s.handleStatusQuery(strings.TrimPrefix(cmdStr, "status:"))
 	} else if strings.HasPrefix(cmdStr, "alarm:") {
@@ -61,18 +62,53 @@ func (s *Service) handleExtendedCommandMessage(msgType ble.MessageType, absSubTy
 		s.handleDBCCommand(strings.TrimPrefix(cmdStr, "dbc:"))
 	} else if strings.HasPrefix(cmdStr, "sms:") {
 		s.handleSMSCommand(strings.TrimPrefix(cmdStr, "sms:"))
+	} else if strings.HasPrefix(cmdStr, "trip:history:") {
+		s.handleHistoryCommand(strings.TrimPrefix(cmdStr, "trip:history:"))
 	} else if strings.HasPrefix(cmdStr, "trip:") {
 		s.handleTripCommand(strings.TrimPrefix(cmdStr, "trip:"))
+	} else if strings.HasPrefix(cmdStr, "cloud-pairing:") {
+		s.handlePairingCommand(strings.TrimPrefix(cmdStr, "cloud-pairing:"))
 	} else {
 		s.log.Warnf("Unknown extended command category: %s", extendedMessageCategory(cmdStr))
 		s.sendExtendedResponse("error:unknown command")
 	}
 }
 
+// extCommandQueueLen bounds extended commands waiting for their worker. When
+// it is full the newest command is dropped and the phone gets no response.
+const extCommandQueueLen = 32
+
+// queueExtendedCommand runs extended commands in arrival order on their own
+// worker. Their RPC and Redis calls can wait for seconds and responses are
+// paced, so on the USOCK dispatch worker they would delay state and link
+// frames and could trip the link keepalive.
+func (s *Service) queueExtendedCommand(run func()) {
+	s.extCmdOnce.Do(func() {
+		s.extCmdQueue = make(chan func(), extCommandQueueLen)
+		go s.runExtendedCommands(s.extCmdQueue)
+	})
+	select {
+	case s.extCmdQueue <- run:
+	default:
+		s.log.Warnf("Extended command queue full; dropping command")
+	}
+}
+
+func (s *Service) runExtendedCommands(queue <-chan func()) {
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case run := <-queue:
+			run()
+		}
+	}
+}
+
 func extendedMessageCategory(message string) string {
 	category, _, _ := strings.Cut(message, ":")
 	switch category {
-	case "alarm", "battery", "ble", "cap", "cloud-pairing", "config", "dbc", "get", "keycard", "ltc", "nav", "pm", "service-mode", "set", "sms", "status", "time", "trip", "usb":
+	case "alarm", "ble", "cap", "cloud-pairing", "config", "dbc", "get", "hash", "keycard", "ltc", "nav", "pm", "r", "service-mode", "set", "sms", "status", "time", "trip", "usb":
 		return category
 	default:
 		return "other"
@@ -95,11 +131,19 @@ func (s *Service) sendExtendedResponse(response string) {
 	s.extRespMu.Lock()
 	defer s.extRespMu.Unlock()
 
+	s.waitExtendedResponseInterval()
+	s.writeExtendedResponse(response)
+}
+
+// The caller holds extRespMu across pacing and transmission.
+func (s *Service) waitExtendedResponseInterval() {
 	if elapsed := time.Since(s.lastExtRespTime); elapsed < extRespMinInterval {
 		time.Sleep(extRespMinInterval - elapsed)
 	}
+}
 
-	if err := writeUARTMessageString(s.usock, ble.TypeExtended, ble.TypeExtendedResponse, response); err != nil {
+func (s *Service) writeExtendedResponse(response string) {
+	if err := writeUARTMessageString(s.GetUSock(), ble.TypeExtended, ble.TypeExtendedResponse, response); err != nil {
 		s.log.Errorf("Failed to send extended response: %v", err)
 	} else {
 		s.log.Infof("Sent extended response category: %s", extendedMessageCategory(response))
@@ -664,10 +708,10 @@ func (s *Service) handleAlarmCommand(cmd string) {
 }
 
 // handleTimeCommand processes time-setting commands.
-func (s *Service) handleTimeCommand(cmd string) {
+func (s *Service) handleTimeCommand(cmd string, receipt int64) {
 	if strings.HasPrefix(cmd, "set ") {
 		timestamp := strings.TrimSpace(strings.TrimPrefix(cmd, "set "))
-		if err := s.setSystemTime(timestamp); err != nil {
+		if err := s.setSystemTime(timestamp, receipt); err != nil {
 			s.sendExtendedResponse(fmt.Sprintf("time:error:%v", err))
 			return
 		}
@@ -675,24 +719,6 @@ func (s *Service) handleTimeCommand(cmd string) {
 	} else {
 		s.sendExtendedResponse("time:error:unknown command")
 	}
-}
-
-// systemTimeArg formats a Unix timestamp for `timedatectl set-time`, which
-// interprets its argument in the system-local timezone. Formatting in local
-// time keeps the wall clock correct; formatting in UTC (as this used to) set
-// the clock off by the local offset, e.g. 2h behind in CEST.
-func systemTimeArg(timestamp int64) string {
-	return time.Unix(timestamp, 0).Format("2006-01-02 15:04:05")
-}
-
-func (s *Service) setSystemTimeDirect(timestamp int64) error {
-	t := time.Unix(timestamp, 0)
-	cmd := exec.Command("timedatectl", "set-time", systemTimeArg(timestamp))
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to set time: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	s.log.Infof("System time set to %s", t.Format(time.RFC3339))
-	return nil
 }
 
 // handleConfigCommand processes configuration commands.
@@ -794,6 +820,13 @@ func (s *Service) handleStatusQuery(key string) {
 		}
 		s.sendExtendedResponse(fmt.Sprintf("status:navigation-available:%s", val))
 
+	case "hdelta:mdb", "hdelta:dbc":
+		component := strings.TrimPrefix(key, "hdelta:")
+		go func() {
+			supported := probeHdelta(s.ipc, component)
+			s.sendExtendedResponse(fmt.Sprintf("status:hdelta:%s:%t", component, supported))
+		}()
+
 	case "version:mdb", "version:dbc":
 		// Installed firmware (OS image) version, published to the
 		// version:<component> hash by version-service on boot. DBC may be
@@ -807,6 +840,37 @@ func (s *Service) handleStatusQuery(key string) {
 
 	default:
 		s.sendExtendedResponse("status:error:unknown key")
+	}
+}
+
+func probeHdelta(client *ipc.Client, component string) bool {
+	var random [16]byte
+	if client == nil || (component != "mdb" && component != "dbc") {
+		return false
+	}
+	if _, err := rand.Read(random[:]); err != nil {
+		return false
+	}
+	nonce := hex.EncodeToString(random[:])
+	key := "ota:hdelta-probe:" + component + ":" + nonce
+	if _, err := client.LPush("scooter:update:"+component, "probe-hdelta:"+nonce); err != nil {
+		return false
+	}
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-deadline.C:
+			return false
+		case <-ticker.C:
+			value, err := client.Get(key)
+			if err == nil {
+				_, _ = client.Do("DEL", key)
+				return value == "1"
+			}
+		}
 	}
 }
 
@@ -841,7 +905,7 @@ func (s *Service) handleLTCCommand(cmd string) {
 	}
 
 	s.ltcBLEPending = true
-	if err := writeUARTMessage(s.usock, ble.TypeLTCControl, subType, value); err != nil {
+	if err := writeUARTMessage(s.GetUSock(), ble.TypeLTCControl, subType, value); err != nil {
 		s.ltcBLEPending = false
 		s.log.Errorf("Failed to send LTC command to nRF: %v", err)
 		s.sendExtendedResponse("ltc:error:send failed")
@@ -928,7 +992,7 @@ func (s *Service) handleBLEForget() {
 
 	go func() {
 		time.Sleep(bleForgetAckGrace)
-		if err := writeUARTMessage(s.usock, ble.TypeBLECommand, ble.SubType(ble.BLECommandDeleteBond), 0); err != nil {
+		if err := writeUARTMessage(s.GetUSock(), ble.TypeBLECommand, ble.SubType(ble.BLECommandDeleteBond), 0); err != nil {
 			s.log.Errorf("Failed to send delete-bond to nRF: %v", err)
 			return
 		}
@@ -963,23 +1027,24 @@ func (s *Service) handleServiceModeCommand(cmd string) {
 
 // capabilityMap maps each command category to its supported commands.
 var capabilityMap = map[string][]string{
-	"battery":      {"snapshot:0", "snapshot:1"},
-	"nav":          {"dest", "clear", "route:add", "route:remove", "route:skip", "route:list", "route:clear", "fav:add", "fav:delete", "fav:navigate", "fav:list"},
-	"keycard":      {"list", "count", "add:<uid>", "remove:<uid>"},
-	"usb":          {"ums", "normal"},
-	"service-mode": {"on", "off"},
-	"time":         {"set"},
-	"config":       {"apn", "hibernate-timer", "update-channel", "auto-standby-seconds"},
-	"status":       {"maps-available", "navigation-available", "version:mdb", "version:dbc"},
-	"alarm":        {"enable", "disable", "arm", "disarm", "start", "start:<seconds>", "stop"},
-	"ltc":          {"enable", "disable", "force-enable", "force-disable", "status"},
-	"ble":          {"forget"},
-	"pm":           {"hibernate-for <duration>", "hibernate-cancel"},
-	"dbc":          {"status", "on", "off", "on-wait", "off-wait"},
-	"ota":          {"transfer"}, // BLE OTA bundle transfer via the 0x0500 GATT service
-	"cap":          {"list", "<category>"},
-	"get":          {"<key>", "list", "list:<prefix>"},
-	"set":          {"<key>:<value>"},
+	"cloud-pairing": {"start", "status", "stop"},
+	"hash":          {"read:<id>:<budget>:<hash>/<fields>", "get:<id>:<offset>:<budget>"},
+	"nav":           {"dest", "clear", "route:add", "route:remove", "route:skip", "route:list", "route:clear", "fav:add", "fav:delete", "fav:navigate", "fav:list"},
+	"keycard":       {"list", "count", "add:<uid>", "remove:<uid>"},
+	"usb":           {"ums", "normal"},
+	"service-mode":  {"on", "off"},
+	"time":          {"set"},
+	"config":        {"apn", "hibernate-timer", "update-channel", "auto-standby-seconds"},
+	"status":        {"maps-available", "navigation-available", "version:mdb", "version:dbc", "hdelta:mdb", "hdelta:dbc"},
+	"alarm":         {"enable", "disable", "arm", "disarm", "start", "start:<seconds>", "stop"},
+	"ltc":           {"enable", "disable", "force-enable", "force-disable", "status"},
+	"ble":           {"forget"},
+	"pm":            {"hibernate-for <duration>", "hibernate-cancel"},
+	"dbc":           {"status", "on", "off", "on-wait", "off-wait"},
+	"ota":           {"transfer", "staged"}, // BLE OTA bundle transfer via the 0x0500 GATT service; "staged" adds upload-without-install and a staged install
+	"cap":           {"list", "<category>"},
+	"get":           {"<key>", "list", "list:<prefix>"},
+	"set":           {"<key>:<value>"},
 }
 
 func (s *Service) capabilityCommands(category string) []string {
@@ -1016,11 +1081,17 @@ func capabilityRegistryFor(bondDelete, tripCounter bool) string {
 	if bondDelete {
 		categories = append(categories, "ble")
 	}
-	categories = append(categories, "pm", "dbc", "ota", "settings")
+	// The ota capability version is what tells a client whether this build can
+	// stage several artifacts and install them on request (OpStartStaged /
+	// OpApplyStaged), instead of uploading and installing one at a time. Older
+	// builds advertise the group without a version and answer such a request
+	// with nothing at all, so the version is the only answer available before
+	// the first write.
+	categories = append(categories, "pm", "dbc", "ota=2", "settings")
 	if tripCounter {
 		categories = append(categories, "trip")
 	}
-	categories = append(categories, "battery=1")
+	categories = append(categories, "hash=1", "cloud-pairing=1")
 	return "cap:ext:" + strings.Join(categories, ":")
 }
 
@@ -1171,6 +1242,10 @@ func (s *Service) handleSettingsSet(cmd string) {
 	key, value, ok := splitSetPayload(cmd)
 	if !ok {
 		s.sendExtendedResponse("set:error:format (expected set:<key>:<value>)")
+		return
+	}
+	if key == "bluetooth.data-browser" {
+		s.sendExtendedResponse("set:error:read-only")
 		return
 	}
 

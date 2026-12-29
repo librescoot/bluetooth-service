@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -21,6 +22,12 @@ const nrfHandshakeTimeout = 2 * time.Second
 // failed:reconnect as appropriate. Late-arriving versions clear the fault
 // via handleBLEVersionMessage, so a slow handshake self-heals.
 func (s *Service) InitializeNRF52() error {
+	if s.link != nil {
+		s.link.holdInitialization()
+		defer s.link.releaseInitialization()
+	}
+	var initErrors []error
+
 	s.nrfInitMu.Lock()
 	defer s.nrfInitMu.Unlock()
 	s.invalidateNRFTimeRequest()
@@ -38,8 +45,9 @@ func (s *Service) InitializeNRF52() error {
 	}
 
 	// 1. Disable data streaming
-	if err := writeUARTMessage(s.usock, ble.TypeDataStream, ble.TypeDataStreamEnable, 0); err != nil {
+	if err := writeUARTMessage(s.GetUSock(), ble.TypeDataStream, ble.TypeDataStreamEnable, 0); err != nil {
 		s.log.Warnf(" failed to disable data streaming: %v", err)
+		initErrors = append(initErrors, fmt.Errorf("disable data stream: %w", err))
 	} else {
 		s.log.Debugf("Sent Disable Data Streaming command")
 	}
@@ -50,6 +58,7 @@ func (s *Service) InitializeNRF52() error {
 	// still returns its version string.
 	if err := s.negotiateHostSession(); err != nil {
 		s.log.Warnf(" failed to request BLE firmware version: %v", err)
+		initErrors = append(initErrors, fmt.Errorf("negotiate host session: %w", err))
 	} else {
 		s.log.Debugf("Sent Request BLE Firmware Version command")
 	}
@@ -62,34 +71,42 @@ func (s *Service) InitializeNRF52() error {
 	time.Sleep(50 * time.Millisecond)
 
 	// 4. Request BLE MAC address
-	if err := writeUARTMessage(s.usock, ble.TypeBLEParam, ble.TypeBLEParamMACAddress, 0); err != nil {
+	if err := writeUARTMessage(s.GetUSock(), ble.TypeBLEParam, ble.TypeBLEParamMACAddress, 0); err != nil {
 		s.log.Warnf(" failed to request BLE MAC address: %v", err)
+		initErrors = append(initErrors, fmt.Errorf("request BLE MAC address: %w", err))
 	} else {
 		s.log.Debugf("Sent Request BLE MAC Address command")
 	}
 	time.Sleep(50 * time.Millisecond)
 
 	// 5. Enable data streaming
-	if err := writeUARTMessage(s.usock, ble.TypeDataStream, ble.TypeDataStreamEnable, 1); err != nil {
+	if err := writeUARTMessage(s.GetUSock(), ble.TypeDataStream, ble.TypeDataStreamEnable, 1); err != nil {
 		s.log.Warnf(" failed to enable data streaming: %v", err)
+		initErrors = append(initErrors, fmt.Errorf("enable data stream: %w", err))
 	} else {
 		s.log.Debugf("Sent Enable Data Streaming command")
 	}
 	time.Sleep(50 * time.Millisecond)
 
 	// 6. Sync data stream
-	if err := writeUARTMessage(s.usock, ble.TypeDataStream, ble.TypeDataStreamSync, 1); err != nil {
+	if err := writeUARTMessage(s.GetUSock(), ble.TypeDataStream, ble.TypeDataStreamSync, 1); err != nil {
 		s.log.Warnf(" Failed to sync data stream: %v", err)
+		initErrors = append(initErrors, fmt.Errorf("sync data stream: %w", err))
 	} else {
 		s.log.Debugf("Sent Data Stream Sync command")
 	}
 	time.Sleep(50 * time.Millisecond)
 
 	// 7. Start advertising (No Whitelist)
-	if err := writeUARTMessage(s.usock, ble.TypeBLECommand, ble.SubType(ble.BLECommandAdvRestartNoWhitelist), 0); err != nil {
+	if err := writeUARTMessage(s.GetUSock(), ble.TypeBLECommand, ble.SubType(ble.BLECommandAdvRestartNoWhitelist), 0); err != nil {
 		s.log.Warnf(" failed to send command to restart advertising without whitelist: %v", err)
+		initErrors = append(initErrors, fmt.Errorf("restart advertising: %w", err))
 	} else {
 		s.log.Debugf("Sent command to restart advertising without whitelist")
+	}
+
+	if err := errors.Join(initErrors...); err != nil {
+		return fmt.Errorf("nRF52 initialization: %w", err)
 	}
 
 	// Block until the version reply arrives or we time out. The version
@@ -121,15 +138,28 @@ func (s *Service) ShutdownNRF52() {
 
 	if s.link != nil {
 		// Stop keepalives and wait for any negotiation or fallback to release the
-		// UART, but retain direct access for the shutdown commands below.
+		// UART before draining state updates.
 		s.link.Suspend()
 		defer s.link.Stop()
 	}
 
-	if s.usock == nil {
+	// A final power-state update may still be in flight as systemd stops this
+	// service. Drain subscriptions before touching the UART, then replay the
+	// current state once while the link is stable.
+	s.StopSubscriptions()
+	if s.ipc != nil {
+		if state, err := s.ipc.HGet("power-manager", "state"); err == nil && state != "" && state != "running" {
+			if err := s.UpdatePowerManagementState(state); err != nil {
+				s.log.Warnf("failed to send final power state %q on shutdown: %v", state, err)
+			}
+		}
+	}
+
+	sock := s.GetUSock()
+	if sock == nil {
 		return
 	}
-	if err := writeUARTMessage(s.usock, ble.TypeDataStream, ble.TypeDataStreamEnable, 0); err != nil {
+	if err := writeUARTMessage(sock, ble.TypeDataStream, ble.TypeDataStreamEnable, 0); err != nil {
 		s.log.Warnf("failed to disable data stream on shutdown: %v", err)
 	} else {
 		s.log.Infof("Disabled nRF data stream on shutdown")
@@ -146,8 +176,8 @@ func (s *Service) ShutdownNRF52() {
 
 // RestartAdvertisingWithoutWhitelist sends command to restart advertising without whitelist
 func (s *Service) RestartAdvertisingWithoutWhitelist() error {
-	if err := writeUARTMessage(s.usock, ble.TypeBLECommand, ble.SubType(ble.BLECommandAdvRestartNoWhitelist), 0); err != nil {
-		return fmt.Errorf("failed to send advertising restart command: %v", err)
+	if err := writeUARTMessage(s.GetUSock(), ble.TypeBLECommand, ble.SubType(ble.BLECommandAdvRestartNoWhitelist), 0); err != nil {
+		return fmt.Errorf("failed to send advertising restart command: %w", err)
 	}
 	s.log.Debugf("Sent command to restart advertising without whitelist")
 	return nil

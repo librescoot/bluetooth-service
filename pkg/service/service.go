@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ type usockCloser interface {
 type firmwareUpdaterInterface interface {
 	CheckAndUpdate(currentVersion string) (bool, error)
 	RecoverFromDFU() error
+	ForceUpdate() error
 }
 
 // Service represents the MDB Bluetooth service
@@ -48,20 +50,20 @@ type Service struct {
 	firmwareUpdater firmwareUpdaterInterface
 	autoUpdate      bool
 	lastMileage     string // last mileage value sent to nRF (for dedup)
+	deadband        deadbandFilter
 	mu              sync.RWMutex
 	reconnectMu     sync.Mutex
 
-	clockSetter  func(int64) error
-	clockMu      sync.Mutex
-	nrfTimeNow   func() time.Time
-	nrfTimeMu    sync.Mutex
-	nrfTimeState nrfTimeState
+	hibernationLEDMu sync.Mutex
 
-	trustedTimeMu  sync.Mutex
-	trustedTimeNTP func() bool
-	trustedTimeGPS func() string
-	lastNTPTrusted bool
-	lastGPSSync    string
+	nrfTimeNow       func() time.Time
+	bootNow          func() (int64, error)
+	clockSocket      string
+	nrfTimeMu        sync.Mutex
+	nrfTimeState     nrfTimeState
+	userTimeRequests chan userTimeRequest
+	userTimeMu       sync.Mutex
+	userTimeLatest   userTimeRequest
 
 	// Track the most recent vehicle state string for diagnostic/log paths.
 	lastVehicleState string
@@ -87,12 +89,30 @@ type Service struct {
 	extRespMu       sync.Mutex
 	lastExtRespTime time.Time
 
+	extCmdOnce  sync.Once
+	extCmdQueue chan func()
+
 	smsMu         sync.Mutex
 	smsSnapshot   *smsSnapshot
 	smsGeneration uint64
 
+	historyMu         sync.Mutex
+	historySnapshot   *historySnapshot
+	historyHandlers   atomic.Int32
+	historyGeneration uint64
+
+	hashMu         sync.Mutex
+	hashSnapshots  map[string]*hashSnapshot
+	hashHandlers   atomic.Int32
+	hashGeneration uint64
+
 	dbcWaitMu     sync.Mutex
 	dbcWaitCancel chan struct{}
+
+	pairingBusy   bool
+	pairingCancel context.CancelFunc
+	pairingWG     sync.WaitGroup
+	pairingRun    func(context.Context, string) ([]byte, error)
 
 	tripResetMu                   sync.Mutex
 	tripResetPending              map[string]chan tripCommandResult
@@ -156,6 +176,7 @@ func New(ipcClient *ipc.Client, destinationClient *ipc.Client, log *logger.Logge
 		destIPC:          destinationClient,
 		log:              log,
 		stopCh:           make(chan struct{}),
+		userTimeRequests: make(chan userTimeRequest, 1),
 		faults:           ipcClient.NewFaultReporter("ble"),
 		hostSessionAckCh: make(chan hostSessionAck, 4),
 		versionRxCh:      make(chan struct{}, 1),
@@ -211,7 +232,9 @@ func (s *Service) reopenUSockAtBaud(baud int) error {
 	device := s.serialDevice
 	handler := s.usockHandler
 	errHandler := s.usockErrHandler
+	// Don't publish a closing descriptor to writers during the baud change.
 	old := s.usock
+	s.usock = nil
 	s.mu.Unlock()
 
 	if old != nil {
@@ -242,10 +265,10 @@ func (s *Service) SetUSock(sock *usock.USOCK) {
 	s.usock = sock
 }
 
-// GetUSock returns the current USOCK connection for sending messages.
+// GetUSock returns the current USOCK connection, or nil while it is closed or being reopened.
 func (s *Service) GetUSock() usockWriter {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.usock
 }
 
@@ -293,9 +316,11 @@ func (s *Service) GetFirmwareUpdater() firmwareUpdaterInterface {
 func (s *Service) CloseUSock() error {
 	s.invalidateNRFTimeRequest()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.usock != nil {
-		return s.usock.Close()
+	sock := s.usock
+	s.usock = nil
+	s.mu.Unlock()
+	if sock != nil {
+		return sock.Close()
 	}
 	return nil
 }
@@ -307,6 +332,8 @@ func (s *Service) CloseUSock() error {
 func (s *Service) ReconnectUSock() error {
 	s.reconnectMu.Lock()
 	defer s.reconnectMu.Unlock()
+	s.link.holdInitialization()
+	defer s.link.releaseInitialization()
 
 	s.invalidateNRFTimeRequest()
 	s.mu.Lock()
@@ -384,6 +411,7 @@ func (s *Service) Stop() {
 	s.mu.Lock()
 	s.stopped = true
 	s.mu.Unlock()
+	s.stopPairingCommands()
 	if s.link != nil {
 		s.link.Stop()
 	}
@@ -456,6 +484,9 @@ func (s *Service) Bootstrap() error {
 // failure rather than returning an error, since a bad init shouldn't prevent
 // the rest of the service from running.
 func (s *Service) startNormally() error {
+	s.link.holdInitialization()
+	defer s.link.releaseInitialization()
+
 	s.mu.RLock()
 	device := s.serialDevice
 	baud := s.baudRate
@@ -514,11 +545,18 @@ func (s *Service) StopSubscriptions() {
 	s.log.Infof("Redis subscriptions stopped")
 }
 
-// RestartSubscriptions stops existing subscriptions and starts new ones
+// RestartSubscriptions stops existing subscriptions and starts a fresh state sync.
 func (s *Service) RestartSubscriptions() {
 	s.restartMu.Lock()
 	defer s.restartMu.Unlock()
 	s.StopSubscriptions()
+
+	// Wait for the old watchers before clearing their cached values.
+	s.mu.Lock()
+	s.lastMileage = ""
+	s.lastVehicleState = ""
+	s.mu.Unlock()
+
 	s.SubscribeToRedisChannels()
 }
 
@@ -533,12 +571,6 @@ func (s *Service) RestartSubscriptions() {
 // subscriptions — StartWithSync re-emits every field.
 func (s *Service) resyncStateToNRF(reason string) {
 	s.log.Infof("Re-pushing state to nRF after %s", reason)
-
-	s.mu.Lock()
-	s.lastMileage = ""
-	s.lastVehicleState = ""
-	s.mu.Unlock()
-
 	s.RestartSubscriptions()
 }
 
@@ -550,6 +582,9 @@ func (s *Service) resyncStateToNRF(reason string) {
 // sent to the pre-reset firmware. Debounced because the nRF re-sends
 // RESET_INFO until ACKed.
 func (s *Service) resyncAfterNRFReset() {
+	s.link.holdInitialization()
+	defer s.link.releaseInitialization()
+
 	s.resyncMu.Lock()
 	if time.Since(s.lastResetResync) < 5*time.Second {
 		s.resyncMu.Unlock()
@@ -559,12 +594,6 @@ func (s *Service) resyncAfterNRFReset() {
 	s.resyncMu.Unlock()
 
 	s.log.Infof("nRF reset: resyncing state to firmware")
-
-	s.mu.Lock()
-	s.lastMileage = ""
-	s.lastVehicleState = ""
-	s.mu.Unlock()
-
 	s.RestartSubscriptions()
 
 	if err := s.InitializeNRF52(); err != nil {
@@ -576,8 +605,9 @@ func (s *Service) resyncAfterNRFReset() {
 	s.link.StartNegotiation()
 }
 
-// setErrorAndSleep sets an error state in Redis and blocks forever to prevent restart loops
-func (s *Service) setErrorAndSleep(errorMsg string) {
+// setServiceError publishes a fatal error state in Redis. The caller runs on
+// the ordered USOCK dispatch worker, so it returns instead of blocking.
+func (s *Service) setServiceError(errorMsg string) {
 	s.log.Errorf("Fatal error: %s", errorMsg)
 
 	// Write error state to Redis
@@ -587,8 +617,4 @@ func (s *Service) setErrorAndSleep(errorMsg string) {
 	}); err != nil {
 		s.log.Errorf("Failed to write BLE service health: %v", err)
 	}
-
-	// Block forever to prevent restart loop
-	s.log.Errorf("Blocking forever to prevent restart loop")
-	select {} // Block indefinitely
 }

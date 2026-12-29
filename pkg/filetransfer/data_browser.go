@@ -87,7 +87,7 @@ func (s *Server) SetDataRoot(path string) error {
 	}
 	info, err := root.Stat(".")
 	if err != nil || !info.IsDir() || identityOf(before) != identityOf(info) {
-		root.Close()
+		_ = root.Close()
 		if err != nil {
 			return err
 		}
@@ -95,11 +95,20 @@ func (s *Server) SetDataRoot(path string) error {
 	}
 	s.resetDataHandles()
 	if s.dataRoot != nil {
-		s.dataRoot.Close()
+		_ = s.dataRoot.Close()
 	}
 	s.dataRoot, s.dataPath = root, path
+	s.restrictedData = false
 	s.dataDirs = make(map[[16]byte]*dataDirectory)
 	s.dataNodes = make(map[[16]byte]*dataNode)
+	return nil
+}
+
+func (s *Server) SetRestrictedDataRoot(path string) error {
+	if err := s.SetDataRoot(path); err != nil {
+		return err
+	}
+	s.restrictedData = true
 	return nil
 }
 
@@ -132,7 +141,7 @@ func sameDirectoryObject(a, b fileIdentity) bool {
 }
 
 func (s *Server) checkedInfo(path string) (os.FileInfo, error) {
-	if s.dataRoot == nil {
+	if s.dataRoot == nil || (s.restrictedData && !restrictedDataPath(path)) {
 		return nil, os.ErrPermission
 	}
 	if path == "." {
@@ -493,6 +502,10 @@ func (s *Server) controlV2(req Request, generation uint64) bool {
 			return true
 		}
 		n.touched = time.Now()
+		if s.restrictedData && !restrictedDataDirectory(n.path) {
+			s.fail(req, ErrDenied)
+			return true
+		}
 		if n.kind != 0 {
 			s.fail(req, ErrChanged)
 			return true
@@ -566,7 +579,7 @@ func (s *Server) listEntry(d *dataDirectory, cursor uint32, check func() error) 
 		}
 		openedInfo, err := iterator.Stat()
 		if err != nil || identityOf(openedInfo) != state.snapshot {
-			iterator.Close()
+			_ = iterator.Close()
 			s.clearListing()
 			return nil, errChanged
 		}
@@ -597,6 +610,13 @@ func (s *Server) listEntry(d *dataDirectory, cursor uint32, check func() error) 
 			continue
 		}
 		name := e.Name()
+		path := name
+		if d.path != "." {
+			path = d.path + "/" + name
+		}
+		if s.restrictedData && !restrictedDataPath(path) {
+			continue
+		}
 		kind := byte(3)
 		size := uint64(0)
 		modified := int64(0)
@@ -746,19 +766,19 @@ func (s *Server) openDataRead(path string, check func() error) (*storedFile, err
 	}
 	opened, err := f.Stat()
 	if err != nil || !opened.Mode().IsRegular() || identityOf(opened) != identityOf(info) {
-		f.Close()
+		_ = f.Close()
 		return nil, errChanged
 	}
 	result := &storedFile{root: s.dataRoot, borrowedRoot: true, file: f, check: check, info: FileInfo{Name: filepath.Base(path), Size: uint64(opened.Size()), Modified: opened.ModTime().Unix()}}
 	hash, err := digest(f, result.info.Size, check)
 	if err != nil {
 		result.file = nil
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	after, err := f.Stat()
 	if err != nil || identityOf(after) != identityOf(opened) {
-		f.Close()
+		_ = f.Close()
 		return nil, errChanged
 	}
 	result.info.Hash = hash
@@ -768,7 +788,7 @@ func (s *Server) openDataRead(path string, check func() error) (*storedFile, err
 func (s *Server) closeDataRoot() {
 	s.clearListing()
 	if s.dataRoot != nil {
-		s.dataRoot.Close()
+		_ = s.dataRoot.Close()
 		s.dataRoot = nil
 	}
 }

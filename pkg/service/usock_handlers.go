@@ -152,7 +152,7 @@ func (s *Service) HandleUSockMessage(frameID byte, payload *usock.Payload) {
 	}
 
 	if msgType == ble.TypeRTC {
-		s.handleNRFTimeReply(paramMap)
+		s.handleNRFTimeReply(paramMap, payload.ReceiptBootNS, payload.ReceiptValid)
 		return
 	}
 
@@ -192,7 +192,7 @@ func (s *Service) HandleUSockMessage(frameID byte, payload *usock.Payload) {
 			case ble.TypeVehicleState:
 				s.handleVehicleStateMessage(relativeSubType, value)
 			case ble.TypeScooterInfo:
-				s.handleScooterInfoMessage(msgType, absSubTypeKey, value) // Pass absolute subtype key
+				s.handleScooterInfoMessage(msgType, absSubTypeKey, value, receiptValue(payload))
 			case ble.TypeBLEParam, ble.TypeBLEPairingPinDisplay, ble.TypeBLEPairingPinRemove, ble.TypeBLEStatus:
 				s.handleBLEParamMessage(msgType, absSubTypeKey, value) // Pass absolute subtype key
 			case ble.TypeBLEVersion:
@@ -219,7 +219,10 @@ func (s *Service) HandleUSockMessage(frameID byte, payload *usock.Payload) {
 			case ble.TypeAccelerometer:
 				s.handleAccelerometerMessage(relativeSubType, value)
 			case ble.TypeExtended:
-				s.handleExtendedCommandMessage(msgType, absSubTypeKey, value)
+				key, receipt := absSubTypeKey, receiptValue(payload)
+				s.queueExtendedCommand(func() {
+					s.handleExtendedCommandMessage(msgType, key, value, receipt)
+				})
 			case ble.TypeLink:
 				s.link.HandleLinkMessage(absSubTypeKey, value)
 			case 0x0000: // Handle generic event messages
@@ -340,8 +343,11 @@ func (s *Service) handleVehicleStateMessage(subType ble.SubType, value interface
 		if temp, ok := convertToInt(value); ok {
 			tempC := float64(temp) / 10.0
 			s.log.Debugf("Received external temperature: %.1f °C", tempC)
-			if err := s.ipc.Hash("scooter").Set("temperature", strconv.FormatFloat(tempC, 'f', 1, 64)); err != nil {
-				s.log.Errorf("Failed to update external temperature in Redis: %v", err)
+			if s.deadband.admit("scooter/temperature", int64(temp), scooterTemperatureDeadband, time.Now()) {
+				if err := s.ipc.Hash("scooter").Set("temperature", strconv.FormatFloat(tempC, 'f', 1, 64)); err != nil {
+					s.deadband.forget("scooter/temperature")
+					s.log.Errorf("Failed to update external temperature in Redis: %v", err)
+				}
 			}
 		} else {
 			s.log.Warnf("Could not decode external temperature value: %v", value)
@@ -353,7 +359,7 @@ func (s *Service) handleVehicleStateMessage(subType ble.SubType, value interface
 }
 
 // handleScooterInfoMessage handles scooter information messages (Mileage, SW Version)
-func (s *Service) handleScooterInfoMessage(msgType ble.MessageType, absSubTypeKey uint16, value interface{}) {
+func (s *Service) handleScooterInfoMessage(msgType ble.MessageType, absSubTypeKey uint16, value interface{}, receipt int64) {
 	s.log.Debugf("Handling Scooter Info message (Type 0x%04x). Absolute subtype key: 0x%04x", msgType, absSubTypeKey)
 
 	expectedMileageSubType := uint16(ble.TypeScooterInfo) + uint16(ble.TypeMileage)
@@ -364,7 +370,7 @@ func (s *Service) handleScooterInfoMessage(msgType ble.MessageType, absSubTypeKe
 	case expectedSystemTimeSubType:
 		if timeStr, ok := convertToString(value); ok {
 			s.log.Infof("Received system time from BLE: %s", timeStr)
-			if err := s.setSystemTime(timeStr); err != nil {
+			if err := s.setSystemTime(timeStr, receipt); err != nil {
 				s.log.Errorf("Failed to set system time: %v", err)
 			}
 		} else {
@@ -455,7 +461,7 @@ func (s *Service) handleBLEVersionMessage(msgType ble.MessageType, absSubTypeKey
 			fwVersion, err := ParseFirmwareVersion(versionStr)
 			if err != nil {
 				s.log.Errorf("Failed to parse firmware version: %v", err)
-				s.setErrorAndSleep("Invalid firmware version format")
+				s.setServiceError("Invalid firmware version format")
 				return
 			}
 
@@ -485,7 +491,7 @@ func (s *Service) handleBLEVersionMessage(msgType ble.MessageType, absSubTypeKey
 					}
 				}
 
-				s.setErrorAndSleep(fmt.Sprintf(
+				s.setServiceError(fmt.Sprintf(
 					"Firmware version %s not supported. Minimum required: v%d.%d.%d. Please upgrade firmware.",
 					versionStr, MinMajor, MinMinor, MinPatch))
 				return
@@ -542,13 +548,15 @@ func (s *Service) handleBLEDebugMessage(msgType ble.MessageType, absSubTypeKey u
 					s.log.Errorf("Failed to write/publish nrf-reset-reason to Redis: %v", err)
 				}
 				// Send ACK back to nRF
-				if err := writeUARTMessage(s.usock, ble.TypeBLEDebug, ble.TypeBLEDebugResetAck, 0); err != nil {
+				if err := writeUARTMessage(s.GetUSock(), ble.TypeBLEDebug, ble.TypeBLEDebugResetAck, 0); err != nil {
 					s.log.Errorf("Failed to send Reset ACK to nRF: %v", err)
 				} else {
 					s.log.Debugf("Sent Reset ACK to nRF")
 				}
 				// The firmware rebooted and lost its cached iMX->nRF state;
 				// re-push everything so BLE consumers don't see stale values.
+				// Off the dispatch worker: re-initialization waits for the
+				// host-session reply, which arrives through that worker.
 				go s.resyncAfterNRFReset()
 			} else {
 				s.log.Warnf("Could not decode nRF Reset Info array values: %v", resetInfoArr)
@@ -697,6 +705,13 @@ func (s *Service) handlePowerManagementMessage(subType ble.SubType, value interf
 		} else {
 			s.log.Debugf("Forwarded reboot request to scooter:power")
 		}
+	case ble.TypePowerManagementHibernationLED:
+		ack, ok := convertToInt(value)
+		if !ok || (ack != 0 && ack != 1) {
+			s.log.Warnf("Invalid hibernation LED retention ACK: %v", value)
+		} else {
+			s.log.Debugf("nRF hibernation LED retention acknowledged: %t", ack == 1)
+		}
 	case ble.TypePowerManagementWakeTimerSet:
 		// ACK from nRF echoing the seconds value we just programmed. A non-zero
 		// echo means the timer is now armed; zero means it was disarmed.
@@ -772,6 +787,8 @@ func (s *Service) handleBLEParamMessage(msgType ble.MessageType, absSubTypeKey u
 				s.noteTripResetBLEStatus(statusStr)
 				if statusStr == "disconnected" {
 					s.clearSMSSnapshot()
+					s.clearHistorySnapshot()
+					s.clearHashSnapshots()
 				}
 				if statusStr == "disconnected" && s.files != nil {
 					s.files.Disconnect()
@@ -1076,7 +1093,15 @@ func (s *Service) handleBatteryInfoMessage(subType ble.SubType, value interface{
 	// Write standard types to Redis only if processed and field name is set
 	if processedStandard && redisField != "" {
 		var err error
-		if isInt {
+		if rule, banded := cbBatteryDeadband[redisField]; banded && isInt {
+			key := redisKey + "/" + redisField
+			if !s.deadband.admit(key, int64(valueInt), rule, time.Now()) {
+				return
+			}
+			if err = s.ipc.Hash(redisKey).Set(redisField, fmt.Sprintf("%d", valueInt)); err != nil {
+				s.deadband.forget(key)
+			}
+		} else if isInt {
 			err = s.ipc.Hash(redisKey).Set(redisField, fmt.Sprintf("%d", valueInt))
 		} else if isString {
 			err = s.ipc.Hash(redisKey).Set(redisField, valueStr)
@@ -1368,4 +1393,11 @@ func (s *Service) sendLTCExtendedResponse(result int) {
 	default:
 		s.sendExtendedResponse(fmt.Sprintf("ltc:error:%d", result))
 	}
+}
+
+func receiptValue(p *usock.Payload) int64 {
+	if !p.ReceiptValid {
+		return -1
+	}
+	return p.ReceiptBootNS
 }

@@ -88,22 +88,17 @@ type DFUPlan struct {
 	Stages  []DFUStage // run these in order, re-entering DFU between each
 }
 
-// BuildDFUPlan compares the installed versions against the target release's
-// shipped zips and returns the minimal sequence of stages to close the gap.
+// BuildDFUPlan compares the installed bootloader against the target release's
+// shipped zips and returns the stages to flash.
 //
-//   - currentBLVersion is the bootloader_version integer reported by the nRF's
-//     DFU serial GET_FIRMWARE_VERSION response (SLIP 0x0B 0x00).
-//   - targetBLVersion comes from parsing the sd_bl.dat init packet in the
-//     shipped -bl- zip.
-//   - targetAppVersion comes from parsing the application .dat init packet in
-//     the shipped -app- zip. It's only used here as a sanity check that the zip
-//     isn't obviously corrupt; the decision to enter this code path at all is
-//     gated upstream on the user-facing version string comparison.
+//   - currentBL is the bootloader_version integer reported by the nRF's DFU
+//     serial GET_FIRMWARE_VERSION response (SLIP 0x0B 0x00).
+//   - targetBL comes from parsing the sd_bl.dat init packet in the shipped
+//     -bl- zip.
 //
 // The bootloader stage is queued only when currentBL < targetBL. The app
-// stage is always queued when we reach this function, because we only get
-// here after the version-string check determined an update is needed.
-func BuildDFUPlan(pair *ZipPair, currentBL, targetBL, targetAppVersion uint32) DFUPlan {
+// stage is always queued: callers decide whether to flash at all.
+func BuildDFUPlan(pair *ZipPair, currentBL, targetBL uint32) DFUPlan {
 	plan := DFUPlan{Version: pair.Version}
 	if currentBL < targetBL {
 		plan.Stages = append(plan.Stages, DFUStage{
@@ -111,8 +106,6 @@ func BuildDFUPlan(pair *ZipPair, currentBL, targetBL, targetAppVersion uint32) D
 			Path:  pair.BLPath,
 		})
 	}
-	// Target app version is available for logging but doesn't gate the stage.
-	_ = targetAppVersion
 	plan.Stages = append(plan.Stages, DFUStage{
 		Label: "application",
 		Path:  pair.AppPath,
