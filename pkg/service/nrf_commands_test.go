@@ -31,9 +31,11 @@ func newVersionPushService(t *testing.T) (*Service, *miniredis.Miniredis) {
 	t.Cleanup(func() { _ = client.Close() })
 
 	return &Service{
-		ipc:   client,
-		usock: &mockUSOCK{},
-		log:   logger.NewLogger(nil, logger.LogLevelNone),
+		ipc:         client,
+		usock:       &mockUSOCK{},
+		log:         logger.NewLogger(nil, logger.LogLevelNone),
+		faults:      client.NewFaultReporter("ble"),
+		versionRxCh: make(chan string, 1),
 	}, mr
 }
 

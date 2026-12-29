@@ -133,6 +133,10 @@ type Service struct {
 	schemaMu    sync.RWMutex
 	schemaCache map[string]settingSchema
 
+	// Serialize init attempts so version replies cannot satisfy another attempt.
+	nrfInitMu   sync.Mutex
+	versionRxCh chan string
+
 	// UART link manager: baud negotiation with the nRF and automatic fallback
 	link *LinkManager
 
@@ -173,6 +177,7 @@ func New(ipcClient *ipc.Client, destinationClient *ipc.Client, log *logger.Logge
 		userTimeRequests: make(chan userTimeRequest, 1),
 		faults:           ipcClient.NewFaultReporter("ble"),
 		hostSessionAckCh: make(chan hostSessionAck, 4),
+		versionRxCh:      make(chan string, 1),
 	}
 	s.link = newLinkManager(s)
 	return s
@@ -318,11 +323,10 @@ func (s *Service) CloseUSock() error {
 	return nil
 }
 
-// ReconnectUSock reopens the serial connection and re-initializes the nRF.
-// Also clears the in-memory dedup caches so that post-DFU state pushes from
-// SubscribeToRedisChannels' StartWithSync are not suppressed against values
-// that were sent to the previous (now replaced) firmware image.
-func (s *Service) ReconnectUSock() error {
+// ReconnectUSock reopens the serial connection, re-initializes the nRF and
+// returns the firmware version it reports. State sync and baud negotiation
+// restart even if the nRF stays silent, so one that answers late still works.
+func (s *Service) ReconnectUSock() (string, error) {
 	s.reconnectMu.Lock()
 	defer s.reconnectMu.Unlock()
 	s.link.holdInitialization()
@@ -332,30 +336,28 @@ func (s *Service) ReconnectUSock() error {
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
-		return fmt.Errorf("service stopped")
+		return "", fmt.Errorf("service stopped")
 	}
 	if s.serialDevice == "" || s.usockHandler == nil {
 		s.mu.Unlock()
-		return fmt.Errorf("serial config not set")
+		return "", fmt.Errorf("serial config not set")
 	}
 	device := s.serialDevice
 	baud := s.baudRate
 	handler := s.usockHandler
 	errHandler := s.usockErrHandler
-	s.lastMileage = ""
-	s.lastVehicleState = ""
 	s.mu.Unlock()
 
 	// Return temporary DFU ownership before reopening. A terminal Stop cannot
 	// be resumed by a late firmware-update completion.
 	if !s.link.Resume() {
-		return fmt.Errorf("service stopped")
+		return "", fmt.Errorf("service stopped")
 	}
 	s.link.resetToDefault()
 
 	sock, err := usock.New(device, baud, handler, s.log)
 	if err != nil {
-		return fmt.Errorf("failed to reconnect to nRF52: %w", err)
+		return "", fmt.Errorf("failed to reconnect to nRF52: %w", err)
 	}
 	if errHandler != nil {
 		sock.SetErrorHandler(errHandler)
@@ -366,18 +368,20 @@ func (s *Service) ReconnectUSock() error {
 	if s.stopped {
 		s.mu.Unlock()
 		_ = sock.Close()
-		return fmt.Errorf("service stopped")
+		return "", fmt.Errorf("service stopped")
 	}
 	s.usock = sock
 	s.mu.Unlock()
 
-	if err := s.InitializeNRF52(); err != nil {
-		return fmt.Errorf("failed to re-initialize nRF52: %w", err)
-	}
+	s.ClearFault(FaultSerialPort)
 
+	version, err := s.InitializeNRF52()
+	s.RestartSubscriptions()
 	s.link.StartNegotiation()
-
-	return nil
+	if err != nil {
+		return "", fmt.Errorf("failed to re-initialize nRF52: %w", err)
+	}
+	return version, nil
 }
 
 // SetFault marks a fault code active. The description reaches the
@@ -434,8 +438,8 @@ func (s *Service) Stop() {
 // timeout, the device is stuck in DFU with no working application — we run
 // the firmware updater's recovery path, which flashes the latest zip pair
 // and brings up USOCK + subscriptions through ReconnectUSock as a side
-// effect. If recovery fails for any reason we fall back to normal startup
-// and let the service run in degraded mode.
+// effect. If recovery fails, the service runs in degraded mode on the port its
+// reconnect attempt opened, or falls back to normal startup if there is none.
 //
 // Otherwise (probe times out or returns garbage) the device is presumed to
 // be running an application; we open USOCK, subscribe to Redis, and run the
@@ -454,12 +458,20 @@ func (s *Service) Bootstrap() error {
 		return fmt.Errorf("Bootstrap: serial config not set; call SetSerialConfig first")
 	}
 
+	// A negotiation started by recovery would close the port while the check
+	// below looks at it.
+	s.link.holdInitialization()
+	defer s.link.releaseInitialization()
+
 	if info, err := QueryDFUFirmwareVersion(device, baud, nrfDFUImageIdxBootloader, probeTimeout); err == nil {
 		s.log.Warnf("nRF found in DFU mode at startup (BL version=%d), running recovery", info.Version)
 		if fu == nil {
 			s.log.Errorf("Firmware updater not configured; cannot recover, falling back to normal startup")
 		} else if err := fu.RecoverFromDFU(); err == nil {
 			s.log.Infof("DFU recovery succeeded; service is up via recovery's reconnect path")
+			return nil
+		} else if s.GetUSock() != nil {
+			s.log.Errorf("DFU recovery failed: %v. Continuing on its reopened serial port.", err)
 			return nil
 		} else {
 			s.log.Errorf("DFU recovery failed: %v. Falling back to normal startup.", err)
@@ -473,9 +485,8 @@ func (s *Service) Bootstrap() error {
 
 // startNormally is the non-recovery half of Bootstrap: opens USOCK, sets the
 // error handler, clears the serial-port fault, subscribes to Redis channels,
-// and runs the nRF init sequence. Sets the FaultNRFInit fault on init
-// failure rather than returning an error, since a bad init shouldn't prevent
-// the rest of the service from running.
+// and runs the nRF init sequence. A failed init is logged rather than returned,
+// since it shouldn't prevent the rest of the service from running.
 func (s *Service) startNormally() error {
 	s.link.holdInitialization()
 	defer s.link.releaseInitialization()
@@ -504,12 +515,8 @@ func (s *Service) startNormally() error {
 	s.SubscribeToRedisChannels()
 
 	s.log.Infof("Initializing communication with nRF52...")
-	if err := s.InitializeNRF52(); err != nil {
-		s.SetFault(FaultNRFInit, fmt.Sprintf("nRF52 initialization sequence failed: %v", err))
+	if _, err := s.InitializeNRF52(); err != nil {
 		s.log.Errorf("Error during nRF52 initialization sequence: %v", err)
-	} else {
-		s.ClearFault(FaultNRFInit)
-		s.log.Infof("nRF52 initialization sequence sent successfully.")
 	}
 
 	s.link.StartNegotiation()
@@ -585,7 +592,7 @@ func (s *Service) resyncAfterNRFReset() {
 	s.log.Infof("nRF reset: resyncing state to firmware")
 	s.RestartSubscriptions()
 
-	if err := s.InitializeNRF52(); err != nil {
+	if _, err := s.InitializeNRF52(); err != nil {
 		s.log.Errorf("nRF reset resync: re-initialization failed: %v", err)
 	}
 

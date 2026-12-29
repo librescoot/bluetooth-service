@@ -200,6 +200,7 @@ func (fu *FirmwareUpdater) CheckAndUpdate(currentVersionStr string) (bool, error
 	if !latestVersion.IsNewerThan(currentVersion) {
 		fu.log.Infof("Current firmware %s is up to date (latest: %s)", currentVersion, latestVersion)
 		fu.lastFlashedVersion = ""
+		fu.service.ClearFault(FaultFirmwareUpdate)
 		fu.setStatus("idle")
 		return false, nil
 	}
@@ -237,8 +238,8 @@ func (fu *FirmwareUpdater) PerformStagedUpdate(pair *ZipPair) error {
 //
 // Safe to call before USOCK has been opened: runStagedUpdate's "stop data
 // stream / close USOCK / stop subs" prelude is a no-op when nothing is
-// running, and the post-flash ReconnectUSock + SubscribeToRedisChannels
-// brings the service up identically to a normal startup.
+// running, and the post-flash ReconnectUSock brings the service up identically
+// to a normal startup.
 func (fu *FirmwareUpdater) RecoverFromDFU() error {
 	if !fu.inProgress.CompareAndSwap(false, true) {
 		return errUpdateInProgress
@@ -407,15 +408,24 @@ func (fu *FirmwareUpdater) runStagedUpdate(pair *ZipPair, initialStatus string) 
 	fu.log.Infof("Waiting for nRF to reboot...")
 	time.Sleep(20 * time.Second)
 
+	return fu.finishUpdate(pair)
+}
+
+// finishUpdate reconnects after a flash. The update only counts as successful
+// once the nRF reports the version that was flashed.
+func (fu *FirmwareUpdater) finishUpdate(pair *ZipPair) error {
 	fu.log.Infof("Reconnecting to nRF...")
-	if err := fu.service.ReconnectUSock(); err != nil {
+	reported, err := fu.service.ReconnectUSock()
+	if err != nil {
 		fu.setStatus("failed:reconnect")
 		fu.service.SetFault(FaultFirmwareUpdate, fmt.Sprintf("reconnect after update failed: %v", err))
 		return fmt.Errorf("failed to reconnect after update: %w", err)
 	}
-
-	fu.log.Infof("Restarting Redis subscriptions...")
-	fu.service.SubscribeToRedisChannels()
+	if !sameFirmwareVersion(reported, pair.Version) {
+		fu.setStatus("failed:version")
+		fu.service.SetFault(FaultFirmwareUpdate, fmt.Sprintf("nRF reports %s after flashing %s", reported, pair.Version))
+		return fmt.Errorf("nRF reports %s after flashing %s", reported, pair.Version)
+	}
 
 	fu.service.ClearFault(FaultFirmwareUpdate)
 	fu.setStatus("success")
@@ -556,11 +566,9 @@ func (fu *FirmwareUpdater) runNordicDFU(firmwarePath string) error {
 func (fu *FirmwareUpdater) attemptReconnect() {
 	fu.log.Infof("Attempting to reconnect after failed update...")
 	time.Sleep(2 * time.Second)
-	if err := fu.service.ReconnectUSock(); err != nil {
+	if _, err := fu.service.ReconnectUSock(); err != nil {
 		fu.log.Errorf("Failed to reconnect after failed update: %v", err)
 	} else {
 		fu.log.Infof("Reconnected successfully after failed update")
-		// Restart subscriptions to sync state
-		fu.service.SubscribeToRedisChannels()
 	}
 }

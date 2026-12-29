@@ -9,7 +9,27 @@ import (
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/librescoot/bluetooth-service/pkg/ble"
+	"github.com/librescoot/bluetooth-service/pkg/usock"
 )
+
+// versionReply encodes the firmware's answer to a version request: the version
+// string and the host-session acknowledgment share one frame.
+func versionReply(version string, hello []int32) []byte {
+	base := uint16(ble.TypeBLEVersion)
+	data, err := cbor.Marshal(map[uint16]map[uint16]any{base: {
+		base + uint16(ble.TypeBLEVersionString):      version,
+		base + uint16(ble.TypeBLEVersionHostSession): []int32{hello[0], hostCapExternalTemperature, hello[2]},
+	}})
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+func replyToVersionRequest(s *Service, version string, hello []int32) {
+	frameID := byte(ble.TypeBLEVersion & 0xff)
+	s.HandleUSockMessage(frameID, &usock.Payload{ID: frameID, Data: versionReply(version, hello)})
+}
 
 type initInterruptUSOCK struct {
 	mu              sync.Mutex
@@ -40,7 +60,7 @@ func (m *initInterruptUSOCK) WriteWithFrameID(_ byte, data []byte) error {
 			if err := cbor.Unmarshal(raw, &hello); err != nil {
 				return err
 			}
-			m.svc.handleHostSessionAck([]interface{}{hello[0], hostCapExternalTemperature, hello[2]})
+			replyToVersionRequest(m.svc, testNRFVersion, hello)
 			if m.closeAfterHello {
 				m.closed = true
 			}
@@ -94,7 +114,7 @@ func (m *overlapUSOCK) WriteWithFrameID(_ byte, data []byte) error {
 			}
 			close(m.helloStarted)
 			<-m.releaseHello
-			m.svc.handleHostSessionAck([]interface{}{hello[0], hostCapExternalTemperature, hello[2]})
+			replyToVersionRequest(m.svc, testNRFVersion, hello)
 		}
 	}
 	if params := message[uint16(ble.TypeLink)]; params != nil {
@@ -143,7 +163,10 @@ func TestRunningNotificationDefersBaudProbeUntilInitialization(t *testing.T) {
 	s.usock = mock
 	s.link = newLinkManager(s)
 	initDone := make(chan error, 1)
-	go func() { initDone <- s.InitializeNRF52() }()
+	go func() {
+		_, err := s.InitializeNRF52()
+		initDone <- err
+	}()
 
 	select {
 	case <-mock.helloStarted:
@@ -188,7 +211,7 @@ func TestNRFInitializationInterruptedAfterHostHandshake(t *testing.T) {
 			mock := &initInterruptUSOCK{svc: s, closeAfterHello: tc.interrupt}
 			s.usock = mock
 
-			err := s.InitializeNRF52()
+			_, err := s.InitializeNRF52()
 			if tc.interrupt {
 				if !errors.Is(err, io.ErrClosedPipe) || mock.failedWrites == 0 || mock.streamEnabled || mock.streamSynced {
 					t.Fatalf("error=%v, failed writes=%d, stream enabled=%t, synced=%t", err, mock.failedWrites, mock.streamEnabled, mock.streamSynced)

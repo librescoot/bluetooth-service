@@ -19,7 +19,7 @@ update-service and return `status:hdelta:<component>:true` only when it
 confirms that its decoder is available. An unavailable board, older updater,
 missing decoder, or timeout returns `false`. The query does not power on the DBC.
 
-The service starts a serial USOCK connection and Redis/Valkey hash watchers. It subscribes to `vehicle`, `battery:0`, `battery:1`, `power-manager`, `engine-ecu`, `system`, `ble`, `navigation`, `usb`, and `keycard`; initial state is synchronized when the watchers start. Baud negotiation is deferred until nRF initialization completes. Failed initialization writes are reported as errors.
+The service starts a serial USOCK connection and Redis/Valkey hash watchers. It subscribes to `vehicle`, `battery:0`, `battery:1`, `power-manager`, `engine-ecu`, `system`, `ble`, `navigation`, `usb`, and `keycard`; initial state is synchronized when the watchers start. Baud negotiation is deferred until nRF initialization completes. Initialization waits for the nRF to report its firmware version and retries the request for about two seconds; without an answer, or when an initialization write fails, `ble:fault` contains code 2 until a version arrives.
 
 It processes these Redis/Valkey list commands on `scooter:bluetooth`:
 
@@ -31,6 +31,11 @@ It processes these Redis/Valkey list commands on `scooter:bluetooth`:
 `firmware-update` flashes the newest matching `-bl-`/`-app-` zip pair in the
 firmware directory without comparing it to the running version, so it can
 also reflash or downgrade. It is ignored while another nRF update is running.
+
+An nRF update counts as successful only after the nRF reports the flashed
+version. Otherwise `ble[firmware-update-status]` is `failed:version` (it reports
+another version) or `failed:reconnect` (it reports none), and `ble:fault`
+contains code 3 until a later update succeeds or the nRF reports a current version.
 
 BLE extended-command requests are topic-prefixed strings. The implementation supports navigation, keycard, USB mode, time, settings, status, alarm, LTC, BLE bond removal, power-management, DBC power, and capability queries. Generic settings reads and writes use the `settings:schema` value published by the settings service; writes reject unknown or read-only keys and validate the schema types that the service understands. Clients should use the `cap` query rather than hard-code the available extended-command set. The full `cap:ext:...` registry is also published to the local Redis `system` hash as `capabilities` at startup and refreshed on `cap:ext` queries. `nav=2` advertises multi-hop navigation; a missing registry or a different nav version must not enable route controls.
 

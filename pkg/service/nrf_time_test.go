@@ -56,7 +56,7 @@ func TestStopPermanentlyDisablesLinkManager(t *testing.T) {
 	if s.link.beginOp() {
 		t.Fatal("beginOp() acquired a stopped link manager")
 	}
-	if err := s.ReconnectUSock(); err == nil {
+	if _, err := s.ReconnectUSock(); err == nil {
 		t.Fatal("ReconnectUSock() reactivated a stopped service")
 	}
 }
